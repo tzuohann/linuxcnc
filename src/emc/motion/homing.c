@@ -58,12 +58,11 @@ void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
    trip, as a fraction of home_search_vel. The joint stops
    (back-off speed)^2 / (2 * accel) past the point where the switch releases
    and the latch move creeps that distance back at home_latch_vel. Stock
-   backs off at the full search speed (ratio 1.0). 1/sqrt(2) halves the
-   distance: Z 80 mm/s, 200 mm/s^2 -> 16 mm becomes 8 mm; X/Y 64 mm/s ->
-   10.24 mm becomes 5.12 mm. Search and latch speeds are untouched.
-   (0.5 = a quarter was built and kept, not installed: operator
-   2026-10-06 "just make it the middle column for now".) */
-#define HOME_BACKOFF_RATIO 0.70710678
+   backs off at the full search speed (ratio 1.0). 0.5 quarters the
+   distance (operator 2026-10-06: halve it, then "halved again"):
+   Z 80 mm/s, 200 mm/s^2 -> 16 mm becomes 4 mm; X/Y 64 mm/s -> 10.24 mm
+   becomes 2.56 mm. Search and latch speeds are untouched. */
+#define HOME_BACKOFF_RATIO 0.5
 
 #define MAX_HOME_SEQUENCES EMCMOT_MAX_JOINTS
 
