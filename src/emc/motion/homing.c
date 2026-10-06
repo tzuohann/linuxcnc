@@ -54,6 +54,17 @@ void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
    now it's a constant.  It is in seconds */
 #define HOME_DELAY 0.100
 
+/* ned 2026-10-06: speed of the back-off move that follows the first switch
+   trip, as a fraction of home_search_vel. The joint stops
+   (back-off speed)^2 / (2 * accel) past the point where the switch releases
+   and the latch move creeps that distance back at home_latch_vel. Stock
+   backs off at the full search speed (ratio 1.0). 1/sqrt(2) halves the
+   distance: Z 80 mm/s, 200 mm/s^2 -> 16 mm becomes 8 mm; X/Y 64 mm/s ->
+   10.24 mm becomes 5.12 mm. Search and latch speeds are untouched.
+   (0.5 = a quarter was built and kept, not installed: operator
+   2026-10-06 "just make it the middle column for now".) */
+#define HOME_BACKOFF_RATIO 0.70710678
+
 #define MAX_HOME_SEQUENCES EMCMOT_MAX_JOINTS
 
 /***********************************************************************
@@ -1148,19 +1159,9 @@ static int base_1joint_state_machine(int joint_num)
                 immediate_state = 1;
                 break;
             }
-            /* set up a move at '-search_vel' to back off of switch, at
-               latch_vel for a synchronized joint so that the overshoot
-               matches its partners' */
-            if (   (H[joint_num].home_sequence < 0)
-                && (H[joint_num].home_latch_vel != 0.0)) {
-                tmp = fabs(H[joint_num].home_latch_vel);
-                if (H[joint_num].home_search_vel > 0.0) { tmp = -tmp; }
-                home_start_move(joint_num, tmp,
-                                H[joint_num].home_latch_dist);
-            } else {
-                home_start_move(joint_num, - H[joint_num].home_search_vel,
-                                H[joint_num].home_latch_dist);
-            }
+            /* set up a move at '-search_vel * HOME_BACKOFF_RATIO' to back off of switch */
+            home_start_move(joint_num, - H[joint_num].home_search_vel * HOME_BACKOFF_RATIO,
+                            H[joint_num].home_latch_dist);
             /* next state */
             H[joint_num].home_state = HOME_FINAL_BACKOFF_WAIT;
             break;
