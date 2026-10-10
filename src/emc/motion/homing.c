@@ -66,6 +66,24 @@ void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
 
 #define MAX_HOME_SEQUENCES EMCMOT_MAX_JOINTS
 
+/* ned 2026-10-09: NO MOVE WITHOUT THE OPERATOR'S TOKEN.
+   On 2026-10-09 a home command issued by the power-on "declare" ran a real
+   64 mm/s switch search on an already-homed gantry and broke a tool rack.
+   Operator: "after power up machine cannot move. period".
+   A home may only START A MOVE (initial back-off, search, back-off, latch,
+   index search, or a final move of non-zero length) on a joint whose
+   move_ok was latched TRUE from the HAL pin homing.move-allow at that
+   joint's HOME_START. Otherwise the home is aborted before anything moves:
+   every joint of the same |HOME_SEQUENCE| ends unhomed and the counter pin
+   homing.move-refused goes up by one. An in-place declare (search = latch = 0
+   and HOME == HOME_OFFSET) never reaches a move start and needs no token.
+   Design and three adversary rounds: ~/controls/docs/plans/no_motion_at_power_on.md
+   Set NED_MOVE_GATE to 0 to compile the gate out (stock behaviour). */
+#ifndef NED_MOVE_GATE
+#define NED_MOVE_GATE 1
+#endif
+#define NED_MOVE_EPS 0.01   /* mm or deg: a final move shorter than this is not a move */
+
 /***********************************************************************
 *                  LOCAL VARIABLE DECLARATIONS                         *
 ************************************************************************/
@@ -141,6 +159,9 @@ typedef struct {
   double       move_start;           // pos_cmd when the current move began
   double       move_dist;            // its HOME_*_DIST bound, 0 = unbounded
   double       move_vel;             // speed of the current move
+#if NED_MOVE_GATE
+  bool         move_ok;              // ned: latched from homing.move-allow at HOME_START
+#endif
 } home_local_data;
 
 static  home_local_data H[EMCMOT_MAX_JOINTS];
@@ -160,6 +181,17 @@ typedef struct {
 } all_joints_home_data_t;
 
 static all_joints_home_data_t *joint_home_data = 0;
+
+#if NED_MOVE_GATE
+// ned move gate: one IN level, one OUT counter (not per joint)
+typedef struct {
+    hal_bool_t move_allow;    // IN  TRUE = a home starting now may move
+    hal_sint_t move_refused;  // OUT count of homes aborted for want of it
+} ned_move_gate_pins_t;
+static ned_move_gate_pins_t *ned_gate = 0;
+static bool ned_move_allow = 0;       // sampled ONCE per servo cycle
+static int  ned_move_refused = 0;
+#endif
 
 /***********************************************************************
 *                      LOCAL FUNCTIONS                                 *
@@ -302,6 +334,39 @@ static bool home_do_moving_checks(int jno)
     } \
 } while(0);
 
+#if NED_MOVE_GATE
+/* A move was about to start without the token. Abort this joint AND every
+   joint of the same |HOME_SEQUENCE| that is homing, so a synchronized pair
+   (the X gantry) can never end half-homed. Nothing has moved. */
+static void ned_refuse_move(int jno)
+{
+    int jj;
+    for (jj = 0; jj < all_joints; jj++) {
+        if (jj == jno) continue;
+        if (   ABS(H[jj].home_sequence) == ABS(H[jno].home_sequence)
+            && (H[jj].homing || H[jj].home_state != HOME_IDLE)) {
+            H[jj].home_state = HOME_ABORT;
+        }
+    }
+    H[jno].home_state = HOME_ABORT;
+    /* a refusal ends the whole home-all: no later sequence group is started */
+    sequence_state = HOME_SEQUENCE_IDLE;
+    ned_move_refused++;
+    rtapi_print_msg(RTAPI_MSG_ERR,
+        _("HOMING: j=%d would have MOVED without homing.move-allow -- home aborted, nothing moved"),
+        jno);
+}
+/* use INSIDE a case of the homing switch, immediately before a move start */
+#define NED_MOVE_GATE_CHECK(joint_num) \
+    if (!H[joint_num].move_ok) { \
+        ned_refuse_move(joint_num); \
+        immediate_state = 1; \
+        break; \
+    }
+#else
+#define NED_MOVE_GATE_CHECK(joint_num)
+#endif
+
 static void update_home_is_synchronized(void) {
     // invoke anytime H[*].home_sequence is altered
     int jno,jj;
@@ -346,6 +411,17 @@ static int base_make_joint_home_pins(int id,int njoints)
         retval += hal_pin_new_bool(id, HAL_IO, &(addr->index_enable),
                                    0, "joint.%d.index-enable", jno);
     }
+#if NED_MOVE_GATE
+    ned_gate = hal_malloc(sizeof(ned_move_gate_pins_t));
+    if (ned_gate == 0) {
+        rtapi_print_msg(RTAPI_MSG_ERR, _("HOMING: ned move gate malloc failed\n"));
+        return -1;
+    }
+    retval += hal_pin_new_bool(id, HAL_IN, &(ned_gate->move_allow),
+                               0, "homing.move-allow");
+    retval += hal_pin_new_si32(id, HAL_OUT, &(ned_gate->move_refused),
+                               0, "homing.move-refused");
+#endif
     return retval;
 } // base_make_joint_home_pins()
 
@@ -630,6 +706,9 @@ static void base_read_homing_in_pins(int njoints)
         H[jno].home_sw      = hal_get_bool(addr->home_sw);      // IN
         H[jno].index_enable = hal_get_bool(addr->index_enable); // IO
     }
+#if NED_MOVE_GATE
+    ned_move_allow = ned_gate ? hal_get_bool(ned_gate->move_allow) : 0; // IN, once per cycle
+#endif
 }
 
 static void base_write_homing_out_pins(int njoints)
@@ -652,6 +731,9 @@ static void base_write_homing_out_pins(int njoints)
         }
         H[jno].index_enable_prev = H[jno].index_enable;
     }
+#if NED_MOVE_GATE
+    if (ned_gate) hal_set_si32(ned_gate->move_refused, ned_move_refused); // OUT
+#endif
 }
 
 static void base_do_home_joint(int jno) {
@@ -910,10 +992,18 @@ static int base_1joint_state_machine(int joint_num)
         immediate_state = 0;
         switch (H[joint_num].home_state) {
         case HOME_IDLE:
-            /* nothing to do */
+#if NED_MOVE_GATE
+            /* ned: an idle joint never holds the token, however it got here
+               (cancel, disable, another joint's home) */
+            H[joint_num].move_ok = 0;
+#endif
             break;
 
         case HOME_START:
+#if NED_MOVE_GATE
+            /* ned: FIRST statement -- latch the token for this joint's cycle */
+            H[joint_num].move_ok = ned_move_allow;
+#endif
             /* This state is responsible for getting the homing process
                started.  It doesn't actually do anything, it simply
                determines what state is next */
@@ -1015,6 +1105,7 @@ static int base_1joint_state_machine(int joint_num)
             }
             H[joint_num].pause_timer = 0;
             /* set up a move at '-search_vel' to back off of switch */
+            NED_MOVE_GATE_CHECK(joint_num)
             home_start_move(joint_num, - H[joint_num].home_search_vel,
                             H[joint_num].home_latch_dist);
             /* next state */
@@ -1064,6 +1155,7 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             /* set up a move at 'search_vel' to find switch */
+            NED_MOVE_GATE_CHECK(joint_num)
             home_start_move(joint_num, H[joint_num].home_search_vel,
                             H[joint_num].home_search_dist);
             /* next state */
@@ -1159,6 +1251,7 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             /* set up a move at '-search_vel * HOME_BACKOFF_RATIO' to back off of switch */
+            NED_MOVE_GATE_CHECK(joint_num)
             home_start_move(joint_num, - H[joint_num].home_search_vel * HOME_BACKOFF_RATIO,
                             H[joint_num].home_latch_dist);
             /* next state */
@@ -1214,6 +1307,7 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             /* set up a move at 'latch_vel' to locate the switch */
+            NED_MOVE_GATE_CHECK(joint_num)
             home_start_move(joint_num, H[joint_num].home_latch_vel,
                             H[joint_num].home_latch_dist);
             /* next state */
@@ -1278,6 +1372,7 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             /* set up a move at 'latch_vel' to locate the switch */
+            NED_MOVE_GATE_CHECK(joint_num)
             home_start_move(joint_num, H[joint_num].home_latch_vel,
                             H[joint_num].home_latch_dist);
             /* next state */
@@ -1364,6 +1459,8 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             H[joint_num].pause_timer = 0;
+            /* ned: refuse before the coordinates are touched */
+            NED_MOVE_GATE_CHECK(joint_num)
             /* Although we don't know the exact home position yet, we
                we reset the joint coordinates now so that screw error
                comp will be appropriate for this portion of the screw
@@ -1469,6 +1566,15 @@ static int base_1joint_state_machine(int joint_num)
                 break; // not all joints at *this* state, wait for them
             }
 
+#if NED_MOVE_GATE
+            /* ned: a final move of real length is a move like any other */
+            if (   fabs(H[joint_num].home - joint->free_tp.curr_pos) > NED_MOVE_EPS
+                && !H[joint_num].move_ok) {
+                ned_refuse_move(joint_num);
+                immediate_state = 1;
+                break;
+            }
+#endif
             /* plan a final move to home position */
             joint->free_tp.pos_cmd = H[joint_num].home;
             /* if home_vel is set (>0) then we use that, otherwise we rapid there */
@@ -1539,6 +1645,9 @@ static int base_1joint_state_machine(int joint_num)
             break;
 
         case HOME_FINISHED:
+#if NED_MOVE_GATE
+            H[joint_num].move_ok = 0;     /* never carries into the next home */
+#endif
             H[joint_num].homing = 0;
             H[joint_num].homed = 1; // finished
             H[joint_num].home_state = HOME_IDLE;
@@ -1592,6 +1701,9 @@ static int base_1joint_state_machine(int joint_num)
 
         case HOME_ABORT:
             for(int i = 0; i < all_joints; i++) {
+#if NED_MOVE_GATE
+                H[i].move_ok = 0;     /* never carries into the next home */
+#endif
                 H[i].homing = 0;
                 H[i].homed = 0;
                 H[i].joint_in_sequence = 0;
