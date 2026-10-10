@@ -82,7 +82,7 @@ void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
 #ifndef NED_MOVE_GATE
 #define NED_MOVE_GATE 1
 #endif
-#define NED_MOVE_EPS 0.01   /* mm or deg: a final move shorter than this is not a move */
+#define NED_MOVE_EPS 0.05   /* mm or deg: a final move shorter than this is not a move (X is 0.005 mm/count; 0.01 was 2 counts of standstill error) */
 
 /***********************************************************************
 *                  LOCAL VARIABLE DECLARATIONS                         *
