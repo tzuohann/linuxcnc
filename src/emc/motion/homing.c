@@ -334,23 +334,60 @@ static bool home_do_moving_checks(int jno)
     } \
 } while(0);
 
+/* ned: is joint i taken down by an abort of joint jno?  Only joints of the
+   same |HOME_SEQUENCE| that are part of this homing run (in the sequence,
+   homing, or in any non-idle state incl. HOME_RETURN_*), plus every joint of
+   a synchronized (negative) sequence even if it already finished, so the
+   X gantry can never end half-homed.  Joints of other sequences, and an idle
+   joint of a positive sequence that was not being homed (A vs C, both
+   unspecified = 999), keep their homed state. */
+static bool home_abort_member(int i, int jno)
+{
+    if (i == jno) { return 1; }
+    if (ABS(H[i].home_sequence) != ABS(H[jno].home_sequence)) { return 0; }
+    if (   H[i].joint_in_sequence
+        || H[i].homing
+        || H[i].home_state != HOME_IDLE) { return 1; }
+    return (H[i].home_sequence < 0 || H[jno].home_sequence < 0);
+} // home_abort_member()
+
+/* ned: abort the homing of jno's group only (PR 4374 un-homed every joint).
+   Stops and un-homes the group, drops the not-yet-started joints of a Home
+   All, and ends the run so no later sequence starts with this group
+   un-homed.  Every abort goes through here: HOME_ABORT and ned_refuse_move. */
+static void home_abort_group(int jno)
+{
+    int i;
+
+    for (i = 0; i < all_joints; i++) {
+        if (home_abort_member(i, jno)) {
 #if NED_MOVE_GATE
-/* A move was about to start without the token. Abort this joint AND every
-   joint of the same |HOME_SEQUENCE| that is homing, so a synchronized pair
-   (the X gantry) can never end half-homed. Nothing has moved. */
+            H[i].move_ok = 0;     /* never carries into the next home */
+#endif
+            H[i].homing = 0;
+            H[i].homed = 0;
+            H[i].joint_in_sequence = 0;
+            joints[i].free_tp.enable = 0;
+            H[i].home_state = HOME_IDLE;
+            H[i].index_enable = 0;
+        } else if (H[i].home_state == HOME_IDLE && !H[i].homing) {
+            /* a later Home All group that never started: not started now */
+            H[i].joint_in_sequence = 0;
+        }
+        /* a joint of another group still in a homing state (only an
+           E-stop/disable cancel puts one there) runs its own abort */
+    }
+    sequence_state = HOME_SEQUENCE_IDLE;
+    homing_active = 0;
+} // home_abort_group()
+
+#if NED_MOVE_GATE
+/* A move was about to start without the token. Abort this joint AND its
+   group (home_abort_group), so a synchronized pair (the X gantry) can never
+   end half-homed and a Home All ends here. Nothing has moved. */
 static void ned_refuse_move(int jno)
 {
-    int jj;
-    for (jj = 0; jj < all_joints; jj++) {
-        if (jj == jno) continue;
-        if (   ABS(H[jj].home_sequence) == ABS(H[jno].home_sequence)
-            && (H[jj].homing || H[jj].home_state != HOME_IDLE)) {
-            H[jj].home_state = HOME_ABORT;
-        }
-    }
-    H[jno].home_state = HOME_ABORT;
-    /* a refusal ends the whole home-all: no later sequence group is started */
-    sequence_state = HOME_SEQUENCE_IDLE;
+    home_abort_group(jno);
     ned_move_refused++;
     rtapi_print_msg(RTAPI_MSG_ERR,
         _("HOMING: j=%d would have MOVED without homing.move-allow -- home aborted, nothing moved"),
@@ -1637,17 +1674,7 @@ static int base_1joint_state_machine(int joint_num)
             break;
 
         case HOME_ABORT:
-            for(int i = 0; i < all_joints; i++) {
-#if NED_MOVE_GATE
-                H[i].move_ok = 0;     /* never carries into the next home */
-#endif
-                H[i].homing = 0;
-                H[i].homed = 0;
-                H[i].joint_in_sequence = 0;
-                joints[i].free_tp.enable = 0;
-                H[i].home_state = HOME_IDLE;
-                H[i].index_enable = 0;
-            }
+            home_abort_group(joint_num);
             immediate_state = 1;
             break;
 
