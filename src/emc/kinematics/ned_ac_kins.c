@@ -18,6 +18,20 @@
 *                               the G43 offset, so this pin stays unlinked.
 *   ned_ac_kins.azimuth-offset  deg added to C for the tilt azimuth.
 *   ned_ac_kins.tilt-sign       +1/-1 physical A vs model.
+*   ned_ac_kins.tram-x/-y       C axis out of tram, deg about machine X/Y
+*                               (plan 22, USER 2026-11-02). Loaded at HAL
+*                               load from head_tram.inc, never written live.
+*   ned_ac_kins.tram-cmax       deg, the largest C correction allowed
+*   ned_ac_kins.tram-fade       deg of A over which the orientation
+*                               correction fades in above vertical
+*
+* TRAM (USER + grandixximo 2026-10-10): the joints A', C' are chosen so the
+* tilted head T*dir(A',C') points exactly along the programmed A, C; the
+* XYZ joints come from the REAL head vector, so the tip is exact everywhere.
+* Near vertical the orientation correction fades to 0 (C would swing by
+* ~theta/sin A); the tip stays exact there too. The constant pivot term
+* P*(T*z - z) is taken out, so every MCS-taught point (G30, puck, rack)
+* keeps its place at A=0. tram 0/0 = the module exactly as before.
 *
 * coordinates=XYZXAC (module param) maps letters to joints in order;
 * the duplicate X carries the gantry pair.
@@ -44,8 +58,13 @@ static const kins_param_desc ned_params[] = {
     { "azimuth-offset", KINS_PARAM_FLOAT, KINS_IN, 0, 90.0 },
     { "tilt-sign",      KINS_PARAM_FLOAT, KINS_IN, 0, 1.0 },
     { "tool-length",    KINS_PARAM_FLOAT, KINS_IN, 1, 0.0 },
+    { "tram-x",         KINS_PARAM_FLOAT, KINS_IN, 0, 0.0 },
+    { "tram-y",         KINS_PARAM_FLOAT, KINS_IN, 0, 0.0 },
+    { "tram-cmax",      KINS_PARAM_FLOAT, KINS_IN, 0, 2.0 },
+    { "tram-fade",      KINS_PARAM_FLOAT, KINS_IN, 0, 30.0 },
 };
-enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH };
+enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
+       P_TRAM_X, P_TRAM_Y, P_TRAM_CMAX, P_TRAM_FADE };
 
 #define JX (p->joint_of_axis[0])
 #define JY (p->joint_of_axis[1])
@@ -60,6 +79,11 @@ enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH };
 #define LEN(p)  ((p)->geometry[P_PIVOT_LENGTH] + (p)->geometry[P_TOOL_LENGTH])
 #define SGN(p)  ((p)->geometry[P_TILT_SIGN])
 #define AZ(p)   ((p)->geometry[P_AZIMUTH])
+#define TRAMMED(p) ((p)->geometry[P_TRAM_X] != 0.0 || \
+                    (p)->geometry[P_TRAM_Y] != 0.0)
+#define TRAM_FLOOR 10.0     /* deg of A: the fade never starts below this */
+#define TRAM_ITERS 30
+#define TRAM_TOL   1e-12    /* deg */
 
 /* pivot -> tip: s2r(L, C+az, 180 - s*A) of 5axiskins, written out:
    (L sin(sA) cos(C+az), L sin(sA) sin(C+az), -L cos(sA)) */
@@ -72,19 +96,121 @@ static void tip_vec(const kins_params *p, double a, double c, PmCartesian *r)
     r->z = -L * cos(ph);
 }
 
+/* unit head direction for (a, c), the same as tip_vec / L */
+static void head_dir(const kins_params *p, double a, double c, PmCartesian *d)
+{
+    const double ph = TO_RAD * SGN(p) * a, th = TO_RAD * (c + AZ(p));
+    d->x =  sin(ph) * cos(th);
+    d->y =  sin(ph) * sin(th);
+    d->z = -cos(ph);
+}
+
+/* T = Ry(ty) Rx(tx) (inv = 0) or its inverse Rx(-tx) Ry(-ty) (inv = 1) */
+static void tram_turn(const kins_params *p, int inv, PmCartesian *v)
+{
+    const double tx = TO_RAD * p->geometry[P_TRAM_X];
+    const double ty = TO_RAD * p->geometry[P_TRAM_Y];
+    double x = v->x, y = v->y, z = v->z, t;
+    if (!inv) {
+        t = y * cos(tx) - z * sin(tx); z = y * sin(tx) + z * cos(tx); y = t;
+        t = x * cos(ty) + z * sin(ty); z = -x * sin(ty) + z * cos(ty); x = t;
+    } else {
+        t = x * cos(ty) - z * sin(ty); z = x * sin(ty) + z * cos(ty); x = t;
+        t = y * cos(tx) + z * sin(tx); z = -y * sin(tx) + z * cos(tx); y = t;
+    }
+    v->x = x; v->y = y; v->z = z;
+}
+
+/* weight of the orientation correction at programmed A: 0 at and near
+   vertical, 1 above a0 + fade, C2 smootherstep between. a0 is where the
+   exact C correction ~theta/sin A first fits inside cmax, never below
+   TRAM_FLOOR, so the correction is bounded and the fade is wide. */
+static double tram_w(const kins_params *p, double a)
+{
+    const double ct = cos(TO_RAD * p->geometry[P_TRAM_X]) *
+                      cos(TO_RAD * p->geometry[P_TRAM_Y]);
+    const double sth = sqrt(fmax(0.0, 1.0 - ct * ct));
+    const double cmax = fmax(p->geometry[P_TRAM_CMAX], 0.01);
+    const double fade = fmax(p->geometry[P_TRAM_FADE], 1.0);
+    double a0 = asin(fmin(1.0, sth / sin(TO_RAD * cmax))) / TO_RAD, u;
+    if (a0 < TRAM_FLOOR) { a0 = TRAM_FLOOR; }
+    u = (fabs(a) - a0) / fade;
+    if (u <= 0.0) { return 0.0; }
+    if (u >= 1.0) { return 1.0; }
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+}
+
+/* programmed (a, c) -> joint (*aj, *cj): the exact solution next to (a, c)
+   of T*dir(aj, cj) = dir(a, c), scaled by the weight */
+static void tram_joints(const kins_params *p, double a, double c,
+                        double *aj, double *cj)
+{
+    PmCartesian v;
+    double w = tram_w(p, a), ph, th, sg = SGN(p), ae, ce;
+    *aj = a; *cj = c;
+    if (w <= 0.0) { return; }
+    head_dir(p, a, c, &v);
+    tram_turn(p, 1, &v);
+    ph = acos(fmax(-1.0, fmin(1.0, -v.z)));          /* [0, pi] */
+    if (sg * a < 0.0) {
+        ph = -ph;
+        th = atan2(-v.y, -v.x);
+    } else {
+        th = atan2(v.y, v.x);
+    }
+    ae = ph / TO_RAD / sg;
+    ce = th / TO_RAD - AZ(p);
+    ce += 360.0 * rint((c - ce) / 360.0);            /* next to c */
+    *aj = a + w * (ae - a);
+    *cj = c + w * (ce - c);
+}
+
+/* the pivot -> tip vector on the REAL head at joints (aj, cj), less the
+   constant pivot term P*(T*u0 - u0), u0 = (0,0,-1): a pure frame shift, so
+   at A=0 with no tool the joints match the untrammed module exactly */
+static void tram_vec(const kins_params *p, double aj, double cj, PmCartesian *r)
+{
+    const double L = LEN(p), P = p->geometry[P_PIVOT_LENGTH];
+    PmCartesian d, u = { 0.0, 0.0, -1.0 };
+    head_dir(p, aj, cj, &d);
+    tram_turn(p, 0, &d);
+    tram_turn(p, 0, &u);
+    r->x = L * d.x - P * (u.x - 0.0);
+    r->y = L * d.y - P * (u.y - 0.0);
+    r->z = L * d.z - P * (u.z + 1.0);
+}
+
 static int ned_forward(const kins_params *p, kins_scratch *s,
                        const double *joints, EmcPose *pos,
                        const KINEMATICS_FORWARD_FLAGS *fflags,
                        KINEMATICS_INVERSE_FLAGS *iflags)
 {
     PmCartesian r;
+    double a = joints[JA], c = joints[JC];
     (void)s; (void)fflags; (void)iflags;
-    tip_vec(p, joints[JA], joints[JC], &r);
+    if (!TRAMMED(p)) {
+        tip_vec(p, joints[JA], joints[JC], &r);
+    } else {
+        /* the position comes straight from the joints; only the pose
+           (a, c) whose inverse lands on these joints needs solving */
+        int k;
+        tram_vec(p, joints[JA], joints[JC], &r);
+        for (k = 0; k < TRAM_ITERS; k++) {
+            double aj, cj, da, dc;
+            tram_joints(p, a, c, &aj, &cj);
+            da = joints[JA] - aj;
+            dc = joints[JC] - cj;
+            a += da;
+            c += dc;
+            if (fabs(da) < TRAM_TOL && fabs(dc) < TRAM_TOL) { break; }
+        }
+        if (k == TRAM_ITERS) { return -1; }
+    }
     pos->tran.x = joints[JX] + r.x;
     pos->tran.y = joints[JY] + r.y;
     pos->tran.z = joints[JZ] + LEN(p) + r.z;
-    pos->a = joints[JA];
-    pos->c = joints[JC];
+    pos->a = a;
+    pos->c = c;
     pos->b = (JB != -1) ? joints[JB] : 0;
     pos->u = (JU != -1) ? joints[JU] : 0;
     pos->v = (JV != -1) ? joints[JV] : 0;
@@ -99,13 +225,19 @@ static int ned_inverse(const kins_params *p, kins_scratch *s,
 {
     PmCartesian r;
     EmcPose P;
+    double aj = pos->a, cj = pos->c;
     (void)s; (void)iflags; (void)fflags;
-    tip_vec(p, pos->a, pos->c, &r);
+    if (!TRAMMED(p)) {
+        tip_vec(p, pos->a, pos->c, &r);
+    } else {
+        tram_joints(p, pos->a, pos->c, &aj, &cj);
+        tram_vec(p, aj, cj, &r);
+    }
     P.tran.x = pos->tran.x - r.x;
     P.tran.y = pos->tran.y - r.y;
     P.tran.z = pos->tran.z - LEN(p) - r.z;
-    P.a = pos->a;
-    P.c = pos->c;
+    P.a = aj;
+    P.c = cj;
     P.b = (JB != -1) ? pos->b : 0;
     P.u = (JU != -1) ? pos->u : 0;
     P.v = (JV != -1) ? pos->v : 0;
@@ -125,6 +257,29 @@ static int ned_jacobian(const kins_params *p, const double *joints,
     double dP[EMCMOT_MAX_AXIS][EMCMOT_MAX_AXIS];
     int a;
     (void)joints; (void)iflags;
+    if (TRAMMED(p)) {
+        /* central differences of the inverse, as kins_util does for a
+           module without a Jacobian; tram 0/0 keeps the closed form */
+        double qp[EMCMOT_MAX_JOINTS], qm[EMCMOT_MAX_JOINTS];
+        int j;
+        for (a = 0; a < EMCMOT_MAX_AXIS; a++) {
+            EmcPose q = *pos;
+            double *v[EMCMOT_MAX_AXIS] = { &q.tran.x, &q.tran.y, &q.tran.z,
+                                           &q.a, &q.b, &q.c, &q.u, &q.v,
+                                           &q.w };
+            for (j = 0; j < EMCMOT_MAX_JOINTS; j++) {
+                qp[j] = qm[j] = joints ? joints[j] : 0.0;
+            }
+            *v[a] += KINS_JACOBIAN_STEP;
+            if (ned_inverse(p, NULL, &q, qp, NULL, NULL)) { return -1; }
+            *v[a] -= 2 * KINS_JACOBIAN_STEP;
+            if (ned_inverse(p, NULL, &q, qm, NULL, NULL)) { return -1; }
+            for (j = 0; j < EMCMOT_MAX_JOINTS; j++) {
+                jac[j][a] = (qp[j] - qm[j]) / (2 * KINS_JACOBIAN_STEP);
+            }
+        }
+        return 0;
+    }
     memset(dP, 0, sizeof(dP));
 
     /* the computed position of the inverse, P = pose - tip_vec, each row
@@ -170,6 +325,12 @@ static int ned_tool_frame(const kins_params *p, const double *joints,
         *cy[i] = -sa * m1x[i] + ca * m1y[i];
         *cz[i] =  m1z[i];
     }
+    if (TRAMMED(p)) {
+        /* the real head: every column turned by T */
+        tram_turn(p, 0, &rot->x);
+        tram_turn(p, 0, &rot->y);
+        tram_turn(p, 0, &rot->z);
+    }
     return 0;
 }
 
@@ -180,6 +341,7 @@ static const kins_ops ned_ops = {
     .tool     = ned_tool_frame,
     .native   = &TOOL_FRAME_SPINDLE,
     .jacobian = ned_jacobian,
+    .slides   = 1,          /* the [AXIS_L] box is checked on the carriage */
 };
 
 const kins_module_info kins_module = {
