@@ -82,8 +82,18 @@ enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
 #define TRAMMED(p) ((p)->geometry[P_TRAM_X] != 0.0 || \
                     (p)->geometry[P_TRAM_Y] != 0.0)
 #define TRAM_FLOOR 10.0     /* deg of A: the fade never starts below this */
+#define TRAM_FADE_MIN 25.0  /* deg of A: a narrower fade asks C for more than
+                               its 16 deg/s2 at 30 deg/s of A (review 2026-11-02:
+                               fade 20 -> 16.4, fade 10 -> 50-75 deg/s2) */
 #define TRAM_ITERS 30
-#define TRAM_TOL   1e-12    /* deg */
+#define TRAM_TOL   1e-12    /* deg, relative to |C| above 1 deg */
+
+/* LATCHED: the tram values in force are taken once, the first time they are
+   seen non-zero (run5 sets them at HAL load, before power-on). A later setp
+   to a different value would step the joints in one servo period and leave
+   canon's planned caps behind, so every call after that returns -1. */
+static int tram_latched = 0;
+static double tram_l[4];
 
 /* pivot -> tip: s2r(L, C+az, 180 - s*A) of 5axiskins, written out:
    (L sin(sA) cos(C+az), L sin(sA) sin(C+az), -L cos(sA)) */
@@ -130,8 +140,11 @@ static double tram_w(const kins_params *p, double a)
     const double ct = cos(TO_RAD * p->geometry[P_TRAM_X]) *
                       cos(TO_RAD * p->geometry[P_TRAM_Y]);
     const double sth = sqrt(fmax(0.0, 1.0 - ct * ct));
-    const double cmax = fmax(p->geometry[P_TRAM_CMAX], 0.01);
-    const double fade = fmax(p->geometry[P_TRAM_FADE], 1.0);
+    /* cmax at least twice the lean: below that the exact correction never
+       fits and the weight would sit at 0 up to A 90 (review 2026-11-02) */
+    const double cmax = fmin(fmax(p->geometry[P_TRAM_CMAX],
+                                  2.0 * asin(sth) / TO_RAD), 45.0);
+    const double fade = fmax(p->geometry[P_TRAM_FADE], TRAM_FADE_MIN);
     double a0 = asin(fmin(1.0, sth / sin(TO_RAD * cmax))) / TO_RAD, u;
     if (a0 < TRAM_FLOOR) { a0 = TRAM_FLOOR; }
     u = (fabs(a) - a0) / fade;
@@ -180,6 +193,22 @@ static void tram_vec(const kins_params *p, double aj, double cj, PmCartesian *r)
     r->z = L * d.z - P * (u.z + 1.0);
 }
 
+/* 0 = the tram in the pins is the latched one (or untrammed); -1 = changed */
+static int tram_check(const kins_params *p)
+{
+    const double *g = p->geometry;
+    if (!TRAMMED(p) && !tram_latched) { return 0; }
+    if (!tram_latched) {
+        tram_l[0] = g[P_TRAM_X]; tram_l[1] = g[P_TRAM_Y];
+        tram_l[2] = g[P_TRAM_CMAX]; tram_l[3] = g[P_TRAM_FADE];
+        tram_latched = 1;
+        return 0;
+    }
+    return (g[P_TRAM_X] == tram_l[0] && g[P_TRAM_Y] == tram_l[1] &&
+            g[P_TRAM_CMAX] == tram_l[2] && g[P_TRAM_FADE] == tram_l[3])
+           ? 0 : -1;
+}
+
 static int ned_forward(const kins_params *p, kins_scratch *s,
                        const double *joints, EmcPose *pos,
                        const KINEMATICS_FORWARD_FLAGS *fflags,
@@ -188,12 +217,15 @@ static int ned_forward(const kins_params *p, kins_scratch *s,
     PmCartesian r;
     double a = joints[JA], c = joints[JC];
     (void)s; (void)fflags; (void)iflags;
+    int rc = 0;
+    if (tram_check(p)) { rc = -1; }
     if (!TRAMMED(p)) {
         tip_vec(p, joints[JA], joints[JC], &r);
     } else {
         /* the position comes straight from the joints; only the pose
            (a, c) whose inverse lands on these joints needs solving */
         int k;
+        const double tol = TRAM_TOL * fmax(1.0, fabs(joints[JC]));
         tram_vec(p, joints[JA], joints[JC], &r);
         for (k = 0; k < TRAM_ITERS; k++) {
             double aj, cj, da, dc;
@@ -202,9 +234,15 @@ static int ned_forward(const kins_params *p, kins_scratch *s,
             dc = joints[JC] - cj;
             a += da;
             c += dc;
-            if (fabs(da) < TRAM_TOL && fabs(dc) < TRAM_TOL) { break; }
+            if (fabs(da) < tol && fabs(dc) < tol) { break; }
         }
-        if (k == TRAM_ITERS) { return -1; }
+        /* not converged: still hand back the best iterate (callers that
+           ignore the code then hold a sane pose), and say so */
+        if (k == TRAM_ITERS) { rc = -1; }
+        if (!isfinite(a) || !isfinite(c) || !isfinite(r.x) ||
+            !isfinite(r.y) || !isfinite(r.z)) {
+            return -1;
+        }
     }
     pos->tran.x = joints[JX] + r.x;
     pos->tran.y = joints[JY] + r.y;
@@ -215,7 +253,7 @@ static int ned_forward(const kins_params *p, kins_scratch *s,
     pos->u = (JU != -1) ? joints[JU] : 0;
     pos->v = (JV != -1) ? joints[JV] : 0;
     pos->w = (JW != -1) ? joints[JW] : 0;
-    return 0;
+    return rc;
 }
 
 static int ned_inverse(const kins_params *p, kins_scratch *s,
@@ -227,11 +265,16 @@ static int ned_inverse(const kins_params *p, kins_scratch *s,
     EmcPose P;
     double aj = pos->a, cj = pos->c;
     (void)s; (void)iflags; (void)fflags;
+    if (tram_check(p)) { return -1; }
     if (!TRAMMED(p)) {
         tip_vec(p, pos->a, pos->c, &r);
     } else {
         tram_joints(p, pos->a, pos->c, &aj, &cj);
         tram_vec(p, aj, cj, &r);
+        if (!isfinite(aj) || !isfinite(cj) || !isfinite(r.x) ||
+            !isfinite(r.y) || !isfinite(r.z)) {
+            return -1;
+        }
     }
     P.tran.x = pos->tran.x - r.x;
     P.tran.y = pos->tran.y - r.y;
