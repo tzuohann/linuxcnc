@@ -23,7 +23,14 @@
 *                               load from head_tram.inc, never written live.
 *   ned_ac_kins.tram-cmax       deg, the largest C correction allowed
 *   ned_ac_kins.tram-fade       deg of A over which the orientation
-*                               correction fades in above vertical
+*                               correction fades in above vertical;
+*                               0 = NO fade (USER 2026-11-30): the exact
+*                               correction at every A, cmax unused
+*   ned_ac_kins.tram-da         deg, A zero residual: the physical tilt is
+*                               A_joint + tram-da (USER 2026-11-30)
+*   ned_ac_kins.tram-phi        deg, C azimuth: the tilt plane at C_joint
+*                               0 lies at azimuth tram-phi from the
+*                               definition "C=0: A+ tips the tool to +Y"
 *
 * TRAM (USER + grandixximo 2026-10-10): the joints A', C' are chosen so the
 * tilted head T*dir(A',C') points exactly along the programmed A, C; the
@@ -32,6 +39,30 @@
 * ~theta/sin A); the tip stays exact there too. The constant pivot term
 * P*(T*z - z) is taken out, so every MCS-taught point (G30, puck, rack)
 * keeps its place at A=0. tram 0/0 = the module exactly as before.
+*
+* HEAD MODEL (USER 2026-11-30): the real tool direction for joints A', C' is
+*   T(tx, ty) * Rz(C' + phi) * Rx(A' + dA) * (0, 0, -1)
+* = T * dir(A' + dA, C' + phi) in head_dir's terms (az 90, tilt-sign 1):
+* the C axis carries the A axis, the C axis itself leans by T. dA and phi
+* are zero offsets: they shift the joints everywhere, with or without a
+* fade, and cause no swing of their own.
+*
+* tram-fade 0 (USER 2026-11-30, "i don't want to fade the correction at
+* all"): the inverse takes, of the two exact joint solutions (A', C') and
+* (-A', C'+180), each C unwrapped next to the current C, the one with the
+* shortest joint move |dA'| + |dC'| from the CURRENT joints (motion hands
+* them in joints[]: control.c fills positions[] from joint->coarse_pos,
+* kins_util restores them before every pass; canon's segment sampling seeds
+* each sample from the one before). The joint travel plays no part (USER
+* 2026-11-30, "i'll live with the limitation for now"): a pose whose
+* shortest solution lies past a limit comes back as it is, never the other
+* solution and never -1, so canon's travel check (motion_planning/
+* segment_cap.cc, 473b7fc308) sees the joint past its limit and refuses the
+* line before motion. This is tram_post's Geo.joints short of its limit
+* filter. Near vertical C' still swings ~180 deg within +-|tram| of A (the
+* planner sees it as an axis and slows), but the joints never step: a move
+* through A 0 continues on the other branch. The forward is the closed
+* form, the pose representation nearest the previous pose.
 *
 * coordinates=XYZXAC (module param) maps letters to joints in order;
 * the duplicate X carries the gantry pair.
@@ -62,9 +93,11 @@ static const kins_param_desc ned_params[] = {
     { "tram-y",         KINS_PARAM_FLOAT, KINS_IN, 0, 0.0 },
     { "tram-cmax",      KINS_PARAM_FLOAT, KINS_IN, 0, 2.0 },
     { "tram-fade",      KINS_PARAM_FLOAT, KINS_IN, 0, 30.0 },
+    { "tram-da",        KINS_PARAM_FLOAT, KINS_IN, 0, 0.0 },
+    { "tram-phi",       KINS_PARAM_FLOAT, KINS_IN, 0, 0.0 },
 };
 enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
-       P_TRAM_X, P_TRAM_Y, P_TRAM_CMAX, P_TRAM_FADE };
+       P_TRAM_X, P_TRAM_Y, P_TRAM_CMAX, P_TRAM_FADE, P_TRAM_DA, P_TRAM_PHI };
 
 #define JX (p->joint_of_axis[0])
 #define JY (p->joint_of_axis[1])
@@ -79,21 +112,28 @@ enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
 #define LEN(p)  ((p)->geometry[P_PIVOT_LENGTH] + (p)->geometry[P_TOOL_LENGTH])
 #define SGN(p)  ((p)->geometry[P_TILT_SIGN])
 #define AZ(p)   ((p)->geometry[P_AZIMUTH])
+#define DA(p)   ((p)->geometry[P_TRAM_DA])
+#define PHI(p)  ((p)->geometry[P_TRAM_PHI])
 #define TRAMMED(p) ((p)->geometry[P_TRAM_X] != 0.0 || \
-                    (p)->geometry[P_TRAM_Y] != 0.0)
+                    (p)->geometry[P_TRAM_Y] != 0.0 || \
+                    (p)->geometry[P_TRAM_DA] != 0.0 || \
+                    (p)->geometry[P_TRAM_PHI] != 0.0)
 #define TRAM_FLOOR 10.0     /* deg of A: the fade never starts below this */
 #define TRAM_FADE_MIN 25.0  /* deg of A: a narrower fade asks C for more than
                                its 16 deg/s2 at 30 deg/s of A (review 2026-11-02:
                                fade 20 -> 16.4, fade 10 -> 50-75 deg/s2) */
 #define TRAM_ITERS 30
 #define TRAM_TOL   1e-12    /* deg, relative to |C| above 1 deg */
+#define NOFADE(p) ((p)->geometry[P_TRAM_FADE] == 0.0)  /* exact everywhere */
+#define TRAM_POLE 1e-12     /* deg of tilt below which a direction is vertical
+                               and its azimuth undefined (tram_post: 1e-12) */
 
 /* LATCHED: the tram values in force are taken once, the first time they are
    seen non-zero (run5 sets them at HAL load, before power-on). A later setp
    to a different value would step the joints in one servo period and leave
    canon's planned caps behind, so every call after that returns -1. */
 static int tram_latched = 0;
-static double tram_l[4];
+static double tram_l[6];
 
 /* pivot -> tip: s2r(L, C+az, 180 - s*A) of 5axiskins, written out:
    (L sin(sA) cos(C+az), L sin(sA) sin(C+az), -L cos(sA)) */
@@ -137,6 +177,7 @@ static void tram_turn(const kins_params *p, int inv, PmCartesian *v)
    TRAM_FLOOR, so the correction is bounded and the fade is wide. */
 static double tram_w(const kins_params *p, double a)
 {
+    if (NOFADE(p)) { return 1.0; }   /* tram-fade 0: full correction at every A */
     const double ct = cos(TO_RAD * p->geometry[P_TRAM_X]) *
                       cos(TO_RAD * p->geometry[P_TRAM_Y]);
     const double sth = sqrt(fmax(0.0, 1.0 - ct * ct));
@@ -153,14 +194,15 @@ static double tram_w(const kins_params *p, double a)
     return u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
 }
 
-/* programmed (a, c) -> joint (*aj, *cj): the exact solution next to (a, c)
-   of T*dir(aj, cj) = dir(a, c), scaled by the weight */
+/* programmed (a, c) -> joint (*aj, *cj) with a fade: the exact solution
+   next to (a, c) of T*dir(aj + dA, cj + phi) = dir(a, c), scaled by the
+   weight; the zero offsets dA, phi apply at every weight */
 static void tram_joints(const kins_params *p, double a, double c,
                         double *aj, double *cj)
 {
     PmCartesian v;
     double w = tram_w(p, a), ph, th, sg = SGN(p), ae, ce;
-    *aj = a; *cj = c;
+    *aj = a - DA(p); *cj = c - PHI(p);
     if (w <= 0.0) { return; }
     head_dir(p, a, c, &v);
     tram_turn(p, 1, &v);
@@ -174,8 +216,8 @@ static void tram_joints(const kins_params *p, double a, double c,
     ae = ph / TO_RAD / sg;
     ce = th / TO_RAD - AZ(p);
     ce += 360.0 * rint((c - ce) / 360.0);            /* next to c */
-    *aj = a + w * (ae - a);
-    *cj = c + w * (ce - c);
+    *aj = a - DA(p) + w * (ae - a);
+    *cj = c - PHI(p) + w * (ce - c);
 }
 
 /* the pivot -> tip vector on the REAL head at joints (aj, cj), less the
@@ -185,12 +227,83 @@ static void tram_vec(const kins_params *p, double aj, double cj, PmCartesian *r)
 {
     const double L = LEN(p), P = p->geometry[P_PIVOT_LENGTH];
     PmCartesian d, u = { 0.0, 0.0, -1.0 };
-    head_dir(p, aj, cj, &d);
+    head_dir(p, aj + DA(p), cj + PHI(p), &d);
     tram_turn(p, 0, &d);
     tram_turn(p, 0, &u);
     r->x = L * d.x - P * (u.x - 0.0);
     r->y = L * d.y - P * (u.y - 0.0);
     r->z = L * d.z - P * (u.z + 1.0);
+}
+
+/* ---- tram-fade 0 ------------------------------------------------------ */
+
+/* physical angles (*ph >= 0 deg from vertical, *th azimuth deg) of the
+   direction v: inv = 1, v = T^-1 dir(a, c) for a programmed pose (the
+   direction the joints must give); inv = 0, v = T dir(aj + dA, cj + phi),
+   the real tool at joints (the direction the pose must name). Returns
+   sin(*ph). At the pole (*ph <= TRAM_POLE) the azimuth is undefined and
+   set to the input's own, as tram_post does. atan2 of the sine, not acos,
+   keeps full precision near vertical. */
+static double tram_angles(const kins_params *p, int inv, double a, double c,
+                          double *ph, double *th)
+{
+    PmCartesian v;
+    double sxy;
+    if (inv) { head_dir(p, a, c, &v); }
+    else     { head_dir(p, a + DA(p), c + PHI(p), &v); }
+    tram_turn(p, inv, &v);
+    sxy = sqrt(v.x * v.x + v.y * v.y);
+    *ph = atan2(sxy, -v.z) / TO_RAD;
+    *th = (*ph > TRAM_POLE) ? atan2(v.y, v.x) / TO_RAD
+                            : c + AZ(p) + (inv ? 0.0 : PHI(p));
+    return sxy;
+}
+
+/* USER 2026-11-30: of the two joint solutions of programmed (a, c),
+   (ph, th) and (-ph, th+180), each C unwrapped next to the current C, the
+   one with the shortest joint move |dA'| + |dC'| from the current joints
+   (cur_a, cur_c); the first wins a tie, as in tram_post Geo.joints. The
+   joint travel is not consulted ("i'll live with the limitation for now"):
+   a solution past a limit is handed back as it is, for canon to refuse. */
+static void tram_pick(const kins_params *p, double a, double c,
+                      double cur_a, double cur_c, double *aj, double *cj)
+{
+    double ph, th, sg = SGN(p), best = -1.0;
+    int i;
+    tram_angles(p, 1, a, c, &ph, &th);
+    for (i = 0; i < 2; i++) {
+        double ca = (i ? -ph : ph) / sg - DA(p);
+        double cc = (i ? th + 180.0 : th) - AZ(p) - PHI(p), cost;
+        cc += 360.0 * rint((cur_c - cc) / 360.0);
+        cost = fabs(ca - cur_a) + fabs(cc - cur_c);
+        if (best < 0.0 || cost < best) { best = cost; *aj = ca; *cj = cc; }
+    }
+}
+
+/* joints (aj, cj) -> the pose (a, c) whose direction is the real tool, in
+   the representation (a, c) or (-a, c+180) nearest the seed pose (the
+   previous pose motion hands in). A vertical real tool leaves c undefined:
+   the seed's c when finite, else the turn count 360*k of C' + phi - Ct0. */
+static void tram_pose(const kins_params *p, double aj, double cj,
+                      double seed_a, double seed_c, double *a, double *c)
+{
+    double ph, th, sg = SGN(p), best = -1.0, sxy;
+    int i;
+    sxy = tram_angles(p, 0, aj, cj, &ph, &th);
+    if (!isfinite(seed_c)) {
+        double ph0, th0;
+        tram_angles(p, 1, 0.0, 0.0, &ph0, &th0);     /* Ct0 = th0 - az */
+        seed_c = 360.0 * rint((cj + PHI(p) - (th0 - AZ(p))) / 360.0);
+    }
+    if (!isfinite(seed_a)) { seed_a = 0.0; }
+    for (i = 0; i < 2; i++) {
+        double ca = (i ? -ph : ph) / sg;
+        double cc = (i ? th + 180.0 : th) - AZ(p), cost;
+        cc += 360.0 * rint((seed_c - cc) / 360.0);
+        cost = fabs(ca - seed_a) + fabs(cc - seed_c);
+        if (best < 0.0 || cost < best) { best = cost; *a = ca; *c = cc; }
+    }
+    if (sxy <= TRAM_POLE) { *c = seed_c; }           /* vertical: keep the seed's C */
 }
 
 /* 0 = the tram in the pins is the latched one (or untrammed); -1 = changed */
@@ -201,11 +314,13 @@ static int tram_check(const kins_params *p)
     if (!tram_latched) {
         tram_l[0] = g[P_TRAM_X]; tram_l[1] = g[P_TRAM_Y];
         tram_l[2] = g[P_TRAM_CMAX]; tram_l[3] = g[P_TRAM_FADE];
+        tram_l[4] = g[P_TRAM_DA]; tram_l[5] = g[P_TRAM_PHI];
         tram_latched = 1;
         return 0;
     }
     return (g[P_TRAM_X] == tram_l[0] && g[P_TRAM_Y] == tram_l[1] &&
-            g[P_TRAM_CMAX] == tram_l[2] && g[P_TRAM_FADE] == tram_l[3])
+            g[P_TRAM_CMAX] == tram_l[2] && g[P_TRAM_FADE] == tram_l[3] &&
+            g[P_TRAM_DA] == tram_l[4] && g[P_TRAM_PHI] == tram_l[5])
            ? 0 : -1;
 }
 
@@ -221,6 +336,15 @@ static int ned_forward(const kins_params *p, kins_scratch *s,
     if (tram_check(p)) { rc = -1; }
     if (!TRAMMED(p)) {
         tip_vec(p, joints[JA], joints[JC], &r);
+    } else if (NOFADE(p)) {
+        /* tram-fade 0: the closed form, no iteration; the pose nearest the
+           one handed in (motion's previous carte_pos_fb / _cmd) */
+        tram_vec(p, joints[JA], joints[JC], &r);
+        tram_pose(p, joints[JA], joints[JC], pos->a, pos->c, &a, &c);
+        if (!isfinite(a) || !isfinite(c) || !isfinite(r.x) ||
+            !isfinite(r.y) || !isfinite(r.z)) {
+            return -1;
+        }
     } else {
         /* the position comes straight from the joints; only the pose
            (a, c) whose inverse lands on these joints needs solving */
@@ -269,7 +393,14 @@ static int ned_inverse(const kins_params *p, kins_scratch *s,
     if (!TRAMMED(p)) {
         tip_vec(p, pos->a, pos->c, &r);
     } else {
-        tram_joints(p, pos->a, pos->c, &aj, &cj);
+        if (NOFADE(p)) {
+            /* joints[] holds the CURRENT joints on entry (control.c fills
+               positions[] from joint->coarse_pos; kins_util restores the
+               caller's joints before every pass) */
+            tram_pick(p, pos->a, pos->c, joints[JA], joints[JC], &aj, &cj);
+        } else {
+            tram_joints(p, pos->a, pos->c, &aj, &cj);
+        }
         tram_vec(p, aj, cj, &r);
         if (!isfinite(aj) || !isfinite(cj) || !isfinite(r.x) ||
             !isfinite(r.y) || !isfinite(r.z)) {
@@ -344,13 +475,14 @@ static int ned_jacobian(const kins_params *p, const double *joints,
 /* Nothing turns the work: the work frame is the machine frame.  The tool
    frame is Rz(C+az) Ry(-sA) Rz(-az): its third column, the tool axis from
    the tip towards the holder, is -tip_vec/L, and at A=0 it is Rz(C) as on
-   5axiskins at B=0. */
+   5axiskins at B=0. With a tram the zero offsets dA, phi are on the joints
+   and every column is turned by T. */
 static int ned_tool_frame(const kins_params *p, const double *joints,
                           PmRotationMatrix *rot,
                           const KINEMATICS_FORWARD_FLAGS *fflags)
 {
-    const double ph = TO_RAD * SGN(p) * joints[JA];
-    const double th = TO_RAD * (joints[JC] + AZ(p)), az = TO_RAD * AZ(p);
+    const double ph = TO_RAD * SGN(p) * (joints[JA] + DA(p));
+    const double th = TO_RAD * (joints[JC] + PHI(p) + AZ(p)), az = TO_RAD * AZ(p);
     const double sp = sin(ph), cp = cos(ph), st = sin(th), ct = cos(th);
     const double sa = sin(-az), ca = cos(-az);
     /* M1 = Rz(th) Ry(-ph), columns m1x m1y m1z */
