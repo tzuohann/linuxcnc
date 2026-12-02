@@ -28,6 +28,10 @@
 *                               correction at every A, cmax unused
 *   ned_ac_kins.tram-da         deg, A zero residual: the physical tilt is
 *                               A_joint + tram-da (USER 2026-11-30)
+*                               NOT redundant with the head_zero.inc A zero:
+*                               same kins math, but the A zero also anchors the
+*                               A joint limit window (A HERE); tram-da moves only
+*                               the physical zero (kept, USER 2026-12-01)
 *   ned_ac_kins.tram-phi        deg, C azimuth: the tilt plane at C_joint
 *                               0 lies at azimuth tram-phi from the
 *                               definition "C=0: A+ tips the tool to +Y"
