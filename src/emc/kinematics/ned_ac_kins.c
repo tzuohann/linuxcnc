@@ -122,6 +122,8 @@ enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
                     (p)->geometry[P_TRAM_Y] != 0.0 || \
                     (p)->geometry[P_TRAM_DA] != 0.0 || \
                     (p)->geometry[P_TRAM_PHI] != 0.0)
+#define LEANS(p) ((p)->geometry[P_TRAM_X] != 0.0 || (p)->geometry[P_TRAM_Y] != 0.0)
+                    /* the C axis leans: pose A0 is not the C axis */
 #define TRAM_FLOOR 10.0     /* deg of A: the fade never starts below this */
 #define TRAM_FADE_MIN 25.0  /* deg of A: a narrower fade asks C for more than
                                its 16 deg/s2 at 30 deg/s of A (review 2026-11-02:
@@ -131,6 +133,12 @@ enum { P_PIVOT_LENGTH, P_AZIMUTH, P_TILT_SIGN, P_TOOL_LENGTH,
 #define NOFADE(p) ((p)->geometry[P_TRAM_FADE] == 0.0)  /* exact everywhere */
 #define TRAM_POLE 1e-12     /* deg of tilt below which a direction is vertical
                                and its azimuth undefined (tram_post: 1e-12) */
+#define TRAM_POLE_J 1e-9    /* deg of joint A' from the C axis (A' = -dA) inside
+                               which the inverse keeps the CURRENT C joint. The
+                               azimuth carries ~3e-15/(A'+dA) deg of rounding
+                               (72 deg at <= 1e-12, 8e-4 at 5e-12, 3e-6 at 1e-9);
+                               keeping C moves the pose's C <= 6e-7 deg in a
+                               round trip; a C count is 2e-4 deg (polefix-2026-12-03) */
 
 /* LATCHED: the tram values in force are taken once, the first time they are
    seen non-zero (run5 sets them at HAL load, before power-on). A later setp
@@ -268,7 +276,12 @@ static double tram_angles(const kins_params *p, int inv, double a, double c,
    one with the shortest joint move |dA'| + |dC'| from the current joints
    (cur_a, cur_c); the first wins a tie, as in tram_post Geo.joints. The
    joint travel is not consulted ("i'll live with the limitation for now"):
-   a solution past a limit is handed back as it is, for canon to refuse. */
+   a solution past a limit is handed back as it is, for canon to refuse.
+   At the C axis of a leaning head (tram-x/-y not both 0; ph <= TRAM_POLE_J,
+   joint A' within that of -dA) every C gives the same tool: C' stays the
+   current C joint (USER 2026-12-03, "the recompute is done correctly"), A'
+   the side nearest the current A. Without a lean the axis is pose A0, where
+   C' follows the pose's C as before. */
 static void tram_pick(const kins_params *p, double a, double c,
                       double cur_a, double cur_c, double *aj, double *cj)
 {
@@ -279,6 +292,7 @@ static void tram_pick(const kins_params *p, double a, double c,
         double ca = (i ? -ph : ph) / sg - DA(p);
         double cc = (i ? th + 180.0 : th) - AZ(p) - PHI(p), cost;
         cc += 360.0 * rint((cur_c - cc) / 360.0);
+        if (ph <= TRAM_POLE_J && LEANS(p)) { cc = cur_c; }   /* the C axis: C stays */
         cost = fabs(ca - cur_a) + fabs(cc - cur_c);
         if (best < 0.0 || cost < best) { best = cost; *aj = ca; *cj = cc; }
     }
