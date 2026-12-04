@@ -1061,6 +1061,9 @@ static void kins_travel_limits(void)
 // what the joints allow along a segment, in the machine's units per second
 // of the path parameter canon plans it with, false where nothing binds,
 // and where along it a joint would leave its travel
+// nearvert: set while canon sends the pieces of a line it cut near the pole
+static bool nv_piece = false;
+
 static bool kins_cap(KinematicsUserContext *ctx, const EmcPose *start, const EmcPose *end,
                      double length, int samples, motion_planning::SegmentPoseFn pose_at, void *arg,
                      double *vel, double *acc, KinsTravel *travel)
@@ -1081,8 +1084,10 @@ static bool kins_cap(KinematicsUserContext *ctx, const EmcPose *start, const Emc
     }
     // a pole: some joint would have to move at any speed at all for the
     // path to advance, and the move crawls rather than being dropped,
-    // since a dropped segment would send the next one along another path
-    if (cap.vel_joint >= 0 && cap.vel < 1e-3) {
+    // since a dropped segment would send the next one along another path.
+    // Not said for the pieces canon cut a line into near the pole
+    // (nearvert): they crawl by design and the whole line is slow, not stuck
+    if (cap.vel_joint >= 0 && cap.vel < 1e-3 && !nv_piece) {
         CANON_ERROR("joint %d cannot follow the move to X%.3f Y%.3f Z%.3f A%.3f B%.3f C%.3f near %.0f%% of its length: the kinematics is singular there and the move crawls",
                     cap.vel_joint, end->tran.x, end->tran.y, end->tran.z, end->a, end->b, end->c, 100.0 * cap.vel_at);
     }
@@ -1369,6 +1374,271 @@ static VelData getStraightVelocity(const CANON_POSITION& pos)
             pos.w);
 }
 
+
+//----------------------------------------------------------------------
+// nearvert-2026-12-03: a line that passes near a singular pose of the
+// kinematics (kins_ops singular: on ned, the leaning C axis of the trammed
+// head, where C' is undefined) is cut so the joint limits can be read
+// along it, the way ned's post writes a tilt from vertical (G0 A0.5, A3,
+// then the target; ned-core.cps NED_A_STEPS).  Nothing is cut on a module
+// without the op, untrammed, or with a fade: the gate below reads HUGE_VAL.
+//   gate   the rigorous minimum of the singular distance along the line:
+//          it is 1-Lipschitz in the tool direction, which moves at most
+//          |dA|+|dB|+|dC| per unit of the line, so between two points
+//          min >= (sd0 + sd1 - path)/2; start from the cap's samples and
+//          bisect every interval that could still be under the limit
+//   steps  a line passing within NV_D_STEP: cut where A crosses -3, -0.5,
+//          0, 0.5, 3 inside it
+//   near   a piece passing within NV_GATE at s*: cuts at s* +- d, 2d, 4d..
+//          (d floored at NV_FLOOR); within NV_SNAP, with both sides at least
+//          NV_SNAP_LONG x d long: one cut at s*, moved onto the singular
+//          pose itself, with an exact stop there (the joint flips through
+//          it and the undefined one is held)
+// Each piece is then its own line with its own joint cap.
+//----------------------------------------------------------------------
+static const double NV_D_STEP = 0.5, NV_GATE = 0.2, NV_SNAP = 1e-5;   // GATE >= the lean: every pass of vertical is graded (a K-sample cap alone missed d 0.0556, sim s9)
+static const double NV_SNAP_LONG = 1e4, NV_FLOOR = 1e-7;
+static const double NV_STEPS[] = {-3.0, -0.5, 0.0, 0.5, 3.0};
+
+struct NvCut {
+    double f;           // where along the line
+    bool snap;          // the point is the singular pose; stop there
+    EmcPose pose;       // that pose (snap only), external units
+};
+
+struct NvIvl { double f0, f1, s0, s1; };
+
+static double nv_sd(KinematicsUserContext *ctx, const KinsLine *l, double f)
+{
+    EmcPose p;
+    kins_line_pose(f, &p, (void *)l);
+    return kinematicsUserSingular(ctx, &p, NULL);
+}
+
+// the minimum singular distance on [f0, f1] of the line, where it is under
+// limit; HUGE_VAL (or the true minimum >= limit) where nothing is under it.
+// Returns the smallest EVALUATED distance; floor_out gets the budget's bound.
+// The tool direction of a pose (A the tilt from vertical, C the spin about
+// it, B a further turn) moves over a stretch of the line by at most
+// |dA| + |dB| + |dC| sin(max |A|): a C turn near vertical barely moves the
+// tool (s11: the generic |dA|+|dB|+|dC| bound made a C turn at A0 bisect to
+// the evaluation cap, ~20 s in canon with the task blocked, and the MDI line
+// seemed to do nothing).  Budget: NV_EVALS; out of it, the smallest lower
+// bound left stands for the minimum (more cuts, never fewer).
+static const int NV_EVALS = 20000;
+
+static double nv_min(KinematicsUserContext *ctx, const KinsLine *l, double f0, double f1,
+                     double limit, int samples, double *fbest, double *floor_out = NULL)
+{
+    // only the letters the singular distance depends on move it (Fable on b8: a B turn with the head
+    // vertical counted |dB| and bisected to the budget)
+    const unsigned m = kinematicsUserSingularAxes(ctx);
+    const double dA = (m & (1u << 3)) ? fabs(l->end.a - l->start.a) : 0.0;
+    const double dB = (m & (1u << 4)) ? fabs(l->end.b - l->start.b) : 0.0;
+    const double dC = (m & (1u << 5)) ? fabs(l->end.c - l->start.c) : 0.0;
+    auto path_of = [&](double fa, double fb) {
+        const double aa = fabs(l->start.a + fa * (l->end.a - l->start.a));
+        const double ab = fabs(l->start.a + fb * (l->end.a - l->start.a));
+        const double tilt = fmin(90.0, fmax(aa, ab));
+        return (dA + dB + dC * sin(tilt * M_PI / 180.0)) * (fb - fa);
+    };
+    std::vector<NvIvl> st;
+    double best = HUGE_VAL, prev, floor_lb = HUGE_VAL;
+    int k, K = samples < 2 ? 2 : samples, evals = 0;
+
+    *fbest = f0;
+    prev = nv_sd(ctx, l, f0);
+    if (!std::isfinite(prev)) { return HUGE_VAL; }
+    best = prev;
+    for (k = 1; k < K; k++) {
+        double f = f0 + (f1 - f0) * k / (K - 1), v = nv_sd(ctx, l, f);
+        if (v < best) { best = v; *fbest = f; }
+        st.push_back({f0 + (f1 - f0) * (k - 1) / (K - 1), f, prev, v});
+        prev = v;
+    }
+    while (!st.empty()) {
+        NvIvl iv = st.back();
+        st.pop_back();
+        double path = path_of(iv.f0, iv.f1), lb = 0.5 * (iv.s0 + iv.s1 - path);
+        if (lb >= fmin(limit, best) * (1.0 - 1e-12)) { continue; }
+        if (path < 1e-14 || (best < limit && path < 1e-3 * best)) { continue; }
+        if (evals >= NV_EVALS) { floor_lb = fmin(floor_lb, fmax(0.0, lb)); continue; }
+        double fm = 0.5 * (iv.f0 + iv.f1), sm = nv_sd(ctx, l, fm);
+        evals++;
+        if (sm < best) { best = sm; *fbest = fm; }
+        st.push_back({iv.f0, fm, iv.s0, sm});
+        st.push_back({fm, iv.f1, sm, iv.s1});
+    }
+    // the EVALUATED minimum; where the budget ran out, the smallest bound left goes to floor_out (the
+    // caller decides with both: a gate may use the bound, a snap only ever an evaluated point)
+    if (floor_out) { *floor_out = floor_lb; }
+    return best;
+}
+
+// the cuts of the line from canon.endPoint to the given end (canon units),
+// sorted, none at either end; empty where the line is left alone
+static std::vector<NvCut> nv_cuts(double x, double y, double z, double a, double b, double c,
+                                  double u, double v, double w)
+{
+    std::vector<NvCut> cuts;
+    KinematicsUserContext *ctx;
+    KinsLine line;
+    double fs;
+
+    if (kins.in_arc) { return cuts; }
+    line.start = to_ext_pose(canon.endPoint);
+    line.end = to_ext_pose(x, y, z, a, b, c, u, v, w);
+    ctx = kins_here();
+    if (!ctx) { return cuts; }
+    // the turn of the letters the singular distance depends on (ned: A, C; a B turn is the table)
+    const unsigned m = kinematicsUserSingularAxes(ctx);
+    const double dang = sqrt(((m & (1u << 3)) ? pow(line.end.a - line.start.a, 2) : 0.0)
+                             + ((m & (1u << 4)) ? pow(line.end.b - line.start.b, 2) : 0.0)
+                             + ((m & (1u << 5)) ? pow(line.end.c - line.start.c, 2) : 0.0));
+    if (dang < 1e-9) { return cuts; }           // the singular distance cannot change along it
+    const int K = kins_samples(&line.start, &line.end, 0.0);
+    double fl0 = HUGE_VAL;
+    const double d0 = nv_min(ctx, &line, 0.0, 1.0, NV_D_STEP, K, &fs, &fl0);
+    if (!(fmin(d0, fl0) < NV_D_STEP)) { return cuts; }
+
+    // the post's steps
+    std::vector<double> f{0.0};
+    const double a0 = line.start.a, a1 = line.end.a;
+    if (a1 != a0) {
+        for (int i = 0; i < 5; i++) {
+            const double s = NV_STEPS[a1 > a0 ? i : 4 - i];
+            if ((s - a0) * (s - a1) < 0.0) {
+                const double t = (s - a0) / (a1 - a0);
+                if (t > f.back() + 1e-12 && t < 1.0 - 1e-12) { f.push_back(t); }
+            }
+        }
+    }
+    f.push_back(1.0);
+
+    for (size_t i = 0; i + 1 < f.size(); i++) {
+        const double fa = f[i], fb = f[i + 1];
+        if (i > 0) { cuts.push_back({fa, false, EmcPose()}); }
+        double at, fl = HUGE_VAL, d = nv_min(ctx, &line, fa, fb, NV_GATE, K, &at, &fl);
+        if (!(fmin(d, fl) < NV_GATE)) { continue; }
+        const double before = (at - fa) * dang, after = (fb - at) * dang;
+        // a snap only on an EVALUATED near pass, strictly inside the piece, both sides long against d
+        // (Fable on b8: the budget's bound 0 made a snap at the START of a B line with the head vertical)
+        if (d < NV_SNAP && before > 0.0 && after > 0.0
+            && before >= NV_SNAP_LONG * d && after >= NV_SNAP_LONG * d) {
+            NvCut cut{at, true, EmcPose()};
+            EmcPose here;
+            kins_line_pose(at, &here, &line);
+            kinematicsUserSingular(ctx, &here, &cut.pose);
+            cuts.push_back(cut);
+            continue;
+        }
+        std::vector<double> g;
+        // s* itself is a cut too: every piece then has the joint rate's peak at an end, where it is
+        // sampled, and the travel check never meets the whole turn inside one piece
+        if (at > fa + 1e-12 && at < fb - 1e-12) { g.push_back(at); }
+        for (double wd = fmax(d, NV_FLOOR); wd < (fb - fa) * dang && g.size() < 120; wd *= 2.0) {
+            const double df = wd / dang;
+            if (at - df > fa + 1e-12) { g.push_back(at - df); }
+            if (at + df < fb - 1e-12) { g.push_back(at + df); }
+        }
+        std::sort(g.begin(), g.end());
+        for (double t : g) { cuts.push_back({t, false, EmcPose()}); }
+    }
+    std::sort(cuts.begin(), cuts.end(), [](const NvCut &p, const NvCut &q) { return p.f < q.f; });
+    return cuts;
+}
+
+// a cut's point in canon units: the line interpolated, or the singular pose
+static void nv_point(const NvCut &cut, const CANON_POSITION &s, const double *e, double *o)
+{
+    const double st[9] = {s.x, s.y, s.z, s.a, s.b, s.c, s.u, s.v, s.w};
+    for (int n = 0; n < 9; n++) { o[n] = st[n] + cut.f * (e[n] - st[n]); }
+    if (cut.snap) {
+        o[3] = FROM_EXT_AX(AXIS_A, cut.pose.a);
+        o[5] = FROM_EXT_AX(AXIS_C, cut.pose.c);
+    }
+}
+
+// the term condition in force, sent again (after an exact stop at a snap)
+static void nv_term_cond(bool stop)
+{
+    auto m = std::make_unique<EMC_TRAJ_SET_TERM_COND>();
+    m->planner_type = -1;
+    m->scurve_peak_scale = -1;
+    if (stop) {
+        m->cond = EMC_TRAJ_TERM_COND_STOP;
+    } else {
+        switch (canon.motionMode) {
+        case CANON_CONTINUOUS:
+            m->cond = EMC_TRAJ_TERM_COND_BLEND;
+            m->tolerance = TO_EXT_LEN(canon.motionTolerance);
+            break;
+        case CANON_EXACT_PATH:
+            m->cond = EMC_TRAJ_TERM_COND_EXACT;
+            break;
+        case CANON_EXACT_STOP:
+        default:
+            m->cond = EMC_TRAJ_TERM_COND_STOP;
+            break;
+        }
+    }
+    interp_list.append(std::move(m));
+}
+
+// whether any piece of a cut line from canon.endPoint, the joints there being
+// seed, is refused (a joint leaves its travel): every piece's cap is read,
+// nothing is sent.  jend gets the joints at the line's end, trav what refused
+// it.  canon.endPoint, kins.joints, the cap memo and the refusal state are all
+// left as they were.
+static bool nv_check(const std::vector<NvCut> &cuts, const double *e, const double *seed,
+                     double *jend, KinsTravel *trav)
+{
+    const CANON_POSITION s = canon.endPoint;
+    double keep[EMCMOT_MAX_JOINTS];
+    const auto refusal0 = refusal;
+    const auto memo0 = kins.memo;
+    bool refused = false;
+
+    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { keep[j] = kins.joints[j]; kins.joints[j] = seed[j]; }
+    refusal.pending = false;
+    kins.memo.valid = false;
+    for (size_t i = 0; i <= cuts.size() && !refused; i++) {
+        double o[9];
+        if (i < cuts.size()) { nv_point(cuts[i], s, e, o); }
+        else { for (int n = 0; n < 9; n++) { o[n] = e[n]; } }
+        (void)getStraightVelocity(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+        refused = refusal.pending;
+        // and where the pieces end: the joints canon followed there, against the travel, in case the
+        // sampled check stood back inside a piece (it does where a joint moves further than its rates
+        // at two samples explain)
+        for (int j = 0; j < kins.limits.joints && !refused; j++) {
+            const double q = kins.joints[j];
+            // a joint that starts past its travel is not followed (the line may bring it back)
+            if (seed[j] > kins.limits.max[j] + 1e-6 || seed[j] < kins.limits.min[j] - 1e-6) { continue; }
+            const int side = q > kins.limits.max[j] + 1e-6 ? 1 : q < kins.limits.min[j] - 1e-6 ? -1 : 0;
+            if (side) {
+                refused = true;
+                refusal.pending = true;
+                refusal.line = -1;
+                refusal.travel.joint = j;
+                refusal.travel.side = side;
+                refusal.travel.limit = side > 0 ? kins.limits.max[j] : kins.limits.min[j];
+                refusal.travel.pos = q;
+                refusal.travel.at = 1.0;
+            }
+        }
+        canonUpdateEndPoint(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+    }
+    if (jend) { for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { jend[j] = kins.joints[j]; } }
+    if (trav) { *trav = refusal.travel; }
+    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { kins.joints[j] = keep[j]; }
+    refusal = refusal0;
+    kins.memo = memo0;
+    kins.memo.valid = false;
+    canonUpdateEndPoint(s);
+    return refused;
+}
+
 #include <vector>
 struct pt {
     double x, y, z, a, b, c, u, v, w;
@@ -1381,6 +1651,13 @@ static std::vector<struct pt> chained_points;
 static void drop_segments(void) {
     chained_points.clear();
 }
+
+static void send_feed_line(int line_no, const StateTag &tag,
+                           double x, double y, double z, double a, double b, double c,
+                           double u, double v, double w);
+static void send_traverse_line(int line_number, double x, double y, double z,
+                               double a, double b, double c, double u, double v, double w);
+static bool nv_send(int line_no, const StateTag &tag, const double *e, bool traverse);
 
 static void flush_segments(void) {
     if(chained_points.empty()) return;
@@ -1398,6 +1675,21 @@ static void flush_segments(void) {
     printf("\n");
 #endif
 
+    // nearvert-2026-12-03: a line near the kinematics' singular pose goes as pieces
+    const StateTag tag0 = pos.tag;      // pos dies with drop_segments()
+    {
+        const double e[9] = {x, y, z, a, b, c, u, v, w};
+        if (nv_send(line_no, tag0, e, false)) { drop_segments(); return; }
+    }
+    send_feed_line(line_no, tag0, x, y, z, a, b, c, u, v, w);
+    drop_segments();
+}
+
+// one feed line from canon.endPoint, as flush_segments always sent it
+static void send_feed_line(int line_no, const StateTag &tag,
+                           double x, double y, double z, double a, double b, double c,
+                           double u, double v, double w)
+{
     VelData linedata = getStraightVelocity(x, y, z, a, b, c, u, v, w);
     if (kins_dropped(line_no)) {
         drop_segments();
@@ -1450,11 +1742,9 @@ static void flush_segments(void) {
     linearMoveMsg->indexer_jnum = -1;
     if ((vel && acc) || canon.spindle[canon.spindle_num].synched) {
         interp_list.set_line_number(line_no);
-        tag_and_send(std::move(linearMoveMsg), pos.tag);
+        tag_and_send(std::move(linearMoveMsg), tag);
     }
     canonUpdateEndPoint(x, y, z, a, b, c, u, v, w);
-
-    drop_segments();
 }
 
 static void get_last_pos(double &lx, double &ly, double &lz) {
@@ -1619,6 +1909,13 @@ static void joint_move(int line_number, const double *joints, int have_joints,
     tag_and_send(std::move(msg), _tag);
 
     canonUpdateEndPoint(x, y, z, a, b, c, u, v, w);
+    // nearvert: the joints this move ends in are known; the next line's cap
+    // (and its travel check, read ahead of motion) starts from them, not
+    // from the joints before the move
+    if (have_joints && joints) {
+        for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { kins.joints[j] = joints[j]; }
+        kins.memo.valid = false;
+    }
 }
 
 void JOINT_TRAVERSE(int line_number, const double *joints, int have_joints,
@@ -1729,14 +2026,32 @@ void generate_move(double vel,double x, double y, double z,
 }
 
 
+static void send_traverse_line(int line_number, double x, double y, double z,
+                               double a, double b, double c, double u, double v, double w);
+
 void STRAIGHT_TRAVERSE(int line_number,
                        double x, double y, double z,
 		               double a, double b, double c,
                        double u, double v, double w)
 {
-    double vel, acc;
-
     flush_segments();
+
+    from_prog(x,y,z,a,b,c,u,v,w);
+    rotate_and_offset_pos(x,y,z,a,b,c,u,v,w);
+
+    // nearvert-2026-12-03: a line near the kinematics' singular pose goes as pieces
+    {
+        const double e[9] = {x, y, z, a, b, c, u, v, w};
+        if (nv_send(line_number, _tag, e, true)) { return; }
+    }
+    send_traverse_line(line_number, x, y, z, a, b, c, u, v, w);
+}
+
+// one traverse from canon.endPoint, as STRAIGHT_TRAVERSE always sent it
+static void send_traverse_line(int line_number, double x, double y, double z,
+                               double a, double b, double c, double u, double v, double w)
+{
+    double vel, acc;
 
     auto linearMoveMsg = std::make_unique<EMC_TRAJ_LINEAR_MOVE>();
 
@@ -1745,9 +2060,6 @@ void STRAIGHT_TRAVERSE(int line_number,
         linearMoveMsg->type = EMC_MOTION_TYPE_INDEXROTARY;
     else
         linearMoveMsg->type = EMC_MOTION_TYPE_TRAVERSE;
-
-    from_prog(x,y,z,a,b,c,u,v,w);
-    rotate_and_offset_pos(x,y,z,a,b,c,u,v,w);
 
     VelData veldata = getStraightVelocity(x, y, z, a, b, c, u, v, w);
     AccelData accdata = getStraightAcceleration(x, y, z, a, b, c, u, v, w);
@@ -1777,6 +2089,59 @@ void STRAIGHT_TRAVERSE(int line_number,
 	START_SPEED_FEED_SYNCH(canon.spindle_num, canon.linearFeedRate, 1);
 
     canonUpdateEndPoint(x, y, z, a, b, c, u, v, w);
+}
+
+// the pieces of a cut line, from canon.endPoint to e; a stop where a cut is a
+// snap; the last piece ends on e
+static void nv_emit(int line_no, const StateTag &tag, const std::vector<NvCut> &cuts,
+                    const double *e, bool traverse, bool stop_at_end)
+{
+    const CANON_POSITION s0 = canon.endPoint;
+    for (size_t i = 0; i <= cuts.size(); i++) {
+        double o[9];
+        const bool last = i == cuts.size();
+        const bool stop = last ? stop_at_end : cuts[i].snap;
+        if (last) { for (int n = 0; n < 9; n++) { o[n] = e[n]; } }
+        else { nv_point(cuts[i], s0, e, o); }
+        if (stop) { nv_term_cond(true); }
+        if (traverse) { send_traverse_line(line_no, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]); }
+        else { send_feed_line(line_no, tag, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]); }
+        if (stop) { nv_term_cond(false); }
+    }
+}
+
+// nearvert: send the line from canon.endPoint to e (canon units) as pieces, if
+// it passes near the kinematics' singular pose; false where it does not (the
+// caller sends it as always).  Every piece's cap is read before any is sent;
+// where one would take a joint out of its travel (ned: the ~180 deg C' turn
+// at the pole running past C's limit) the whole line is refused, as any line
+// is, and nothing of it is queued (USER 2026-12-03: the guard working
+// correctly; never run through the limit).
+static bool nv_send(int line_no, const StateTag &tag, const double *e, bool traverse)
+{
+    std::vector<NvCut> cuts = nv_cuts(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    if (cuts.empty()) { return false; }
+    KinematicsUserContext *ctx = kins_here();
+    if (!ctx) { return false; }
+
+    nv_piece = true;
+    EmcPose start = to_ext_pose(canon.endPoint);
+    kins_seed(ctx, &start);
+    double j0[EMCMOT_MAX_JOINTS];
+    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { j0[j] = kins.joints[j]; }
+    KinsTravel tr;
+    if (nv_check(cuts, e, j0, NULL, &tr)) {
+        if (!refusal.pending) {
+            refusal.pending = true;
+            refusal.line = -1;
+            refusal.travel = tr;
+        }
+        (void)kins_dropped(line_no);
+    } else {
+        nv_emit(line_no, tag, cuts, e, traverse, false);
+    }
+    nv_piece = false;
+    return true;
 }
 
 void STRAIGHT_FEED(int line_number, double x, double y, double z, double a, double b, double c, double u, double v, double w)

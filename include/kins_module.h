@@ -335,6 +335,16 @@ typedef int (*kins_jacobian_fn)(const kins_params *p, const double *joint,
                                 double jac[EMCMOT_MAX_JOINTS][EMCMOT_MAX_AXIS],
                                 const KINEMATICS_INVERSE_FLAGS *iflags);
 
+/* How far a pose is from the nearest singular pose of the type, in pose
+   degrees of tool direction: a pose where some joint is undefined and can
+   take any value without the tool moving (a trammed head's C axis).  The
+   distance is 1-Lipschitz in the tool direction.  nearest, when not NULL,
+   gets that singular pose in the representation (a, c) or (-a, c+180)
+   nearest pos, the other coordinates copied from pos.  HUGE_VAL where the
+   type has none near any pose (canon then leaves its lines alone). */
+typedef double (*kins_singular_fn)(const kins_params *p, const EmcPose *pos,
+                                   EmcPose *nearest);
+
 /* The maths of one kinematics type.  forward and inverse are required; the
    frames, the native rotation and the Jacobian are optional as before, and
    a missing Jacobian is differenced from the inverse.  fwd_iterates says the
@@ -376,6 +386,10 @@ typedef struct kins_ops {
     int                     slides;             /* joints are the slides, letters by the map */
     kins_pose_frame_fn      pose_work;
     kins_pose_frame_fn      pose_tool;
+    kins_singular_fn        singular;           /* NULL: no singular pose */
+    unsigned                singular_axes;      /* the pose letters the singular
+                                                   distance depends on, bit n =
+                                                   EmcPose axis n (A 3, B 4, C 5) */
 } kins_ops;
 
 /* A module described for a caller outside RT: its table, its joint

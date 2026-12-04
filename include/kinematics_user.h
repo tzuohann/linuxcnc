@@ -184,6 +184,20 @@ const kins_params* kinematicsUserParams(KinematicsUserContext* ctx);
 int kinematicsUserIsIdentity(KinematicsUserContext* ctx);
 
 /**
+ * The selected type's distance from its nearest singular pose (kins_ops
+ * singular), in degrees of tool direction; nearest, when not NULL, gets
+ * that pose.  HUGE_VAL where the type has no singular op.
+ */
+double kinematicsUserSingular(KinematicsUserContext* ctx, const EmcPose* pos,
+                              EmcPose* nearest);
+
+/**
+ * The pose letters the selected type's singular distance depends on, bit n
+ * for EmcPose axis n (A 3, B 4, C 5); 0 where the type has no singular op.
+ */
+unsigned kinematicsUserSingularAxes(KinematicsUserContext* ctx);
+
+/**
  * Whether the selected type states its frames from the pose, a parallel
  * machine whose joints are struts: it orients the tool with the letters
  * of its pose and with no rotary joint.

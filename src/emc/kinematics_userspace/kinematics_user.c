@@ -592,6 +592,27 @@ int kinematicsUserJacobianAt(KinematicsUserContext* ctx,
     return 0;
 }
 
+double kinematicsUserSingular(KinematicsUserContext* ctx, const EmcPose* pos,
+                              EmcPose* nearest)
+{
+    const kins_ops *ops;
+
+    if (!ctx || !ctx->initialized || !pos || ctx->rt_only) return HUGE_VAL;
+    ops = ctx->info.ops[ctx->ktype];
+    if (!ops || !ops->singular) return HUGE_VAL;
+    refresh(ctx);
+    return ops->singular(&ctx->params, pos, nearest);
+}
+
+unsigned kinematicsUserSingularAxes(KinematicsUserContext* ctx)
+{
+    const kins_ops *ops;
+
+    if (!ctx || !ctx->initialized || ctx->rt_only) return 0;
+    ops = ctx->info.ops[ctx->ktype];
+    return (ops && ops->singular) ? ops->singular_axes : 0;
+}
+
 int kinematicsUserIsIdentity(KinematicsUserContext* ctx)
 {
     if (!ctx || !ctx->initialized || ctx->rt_only) return 0;

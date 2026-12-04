@@ -14,6 +14,13 @@
 #include "segment_cap.hh"
 #include <cmath>
 
+/* A sample ON a singular pose of the kinematics (kins_ops singular closer
+   than this, deg) is left out: there a joint is undefined and held (the
+   exact point canon cuts a line at when it passes the pole), its rate
+   means nothing, and it is not "unanswered" either, so canon reports
+   nothing for it.  The joints still walk through it. */
+#define SEGMENT_CAP_SKIP 1e-9
+
 namespace motion_planning {
 
 /* at each sample: the joints, the rate of every joint per unit of path
@@ -261,20 +268,23 @@ static void travel(KinematicsUserContext *ctx, const SegmentCapLimits *lim,
 {
     static int watch[KINEMATICS_USER_MAX_JOINTS];
     static TravelPoint a, b;
-    int k, j, any = 0, reads = TRAVEL_READS;
+    int k, k0 = 0, j, any = 0, reads = TRAVEL_READS;
 
-    if (!ok[0]) { return; }
+    /* a line that starts on a singular pose has its first sample left out
+       (SEGMENT_CAP_SKIP): follow the travel from the next one */
+    if (!ok[0] && K > 1 && ok[1]) { k0 = 1; }
+    if (!ok[k0]) { return; }
     /* a side of the travel the joint starts past is not followed: the move
        may be the one bringing it back */
     for (j = 0; j < njoints; j++) {
         watch[j] = 0;
-        if (std::isfinite(lim->max[j]) && q[0][j] <= lim->max[j] + TRAVEL_HAIR) { watch[j] |= WATCH_MAX; }
-        if (std::isfinite(lim->min[j]) && q[0][j] >= lim->min[j] - TRAVEL_HAIR) { watch[j] |= WATCH_MIN; }
+        if (std::isfinite(lim->max[j]) && q[k0][j] <= lim->max[j] + TRAVEL_HAIR) { watch[j] |= WATCH_MAX; }
+        if (std::isfinite(lim->min[j]) && q[k0][j] >= lim->min[j] - TRAVEL_HAIR) { watch[j] |= WATCH_MIN; }
         any |= watch[j];
     }
     if (!any) { return; }
-    travel_load(&a, 0, njoints);
-    for (k = 1; k < K; k++) {
+    travel_load(&a, k0, njoints);
+    for (k = k0 + 1; k < K; k++) {
         if (!ok[k]) { return; }
         travel_load(&b, k, njoints);
         if (travel_jumped(a, b, njoints)) { return; }
@@ -318,6 +328,14 @@ int segmentCap(KinematicsUserContext *ctx, const SegmentCapLimits *lim,
     if (njoints > KINEMATICS_USER_MAX_JOINTS) { njoints = KINEMATICS_USER_MAX_JOINTS; }
     out->samples = K;
 
+    /* a line ON the singular pose all along (a slide move with the head
+       there) is sampled as it always was: nothing is left out */
+    bool skip_some = false;
+    for (k = 0; k < K && !skip_some; k++) {
+        EmcPose ps;
+        pose_at((double)k / (double)(K - 1), &ps, arg);
+        skip_some = !(kinematicsUserSingular(ctx, &ps, NULL) < SEGMENT_CAP_SKIP);
+    }
     for (k = 0; k < K; k++) {
         double f = (double)k / (double)(K - 1);
 
@@ -325,6 +343,16 @@ int segmentCap(KinematicsUserContext *ctx, const SegmentCapLimits *lim,
         /* the joints at the sample, seeded from the sample before so the
            whole segment stays on one solution branch, then the Jacobian
            on that branch */
+        if (skip_some) {
+            EmcPose ps;
+            pose_at(f, &ps, arg);
+            if (kinematicsUserSingular(ctx, &ps, NULL) < SEGMENT_CAP_SKIP) {
+                double held[KINEMATICS_USER_MAX_JOINTS];
+                ok[k] = false;
+                (void)sample_at(ctx, length, K, pose_at, arg, njoints, f, joints, held);
+                continue;
+            }
+        }
         ok[k] = sample_at(ctx, length, K, pose_at, arg, njoints, f, joints, g[k]);
         if (!ok[k]) {
             out->unanswered++;

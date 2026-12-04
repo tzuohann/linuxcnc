@@ -438,6 +438,26 @@ static int ned_inverse(const kins_params *p, kins_scratch *s,
     return kinsPoseToMappedJoints(p, &P, joints);
 }
 
+/* kins_ops singular: the tool's angle from the leaning C axis (deg), the
+   joint tilt |A' + dA| the inverse gives, from the pose alone.  The only
+   singular pose with tram-fade 0 and a lean is the C axis, where C' is
+   undefined; without a lean, or with a fade (joints = pose near vertical),
+   nothing is reported.  nearest: the pose of the C axis itself (joint
+   A' = -dA) in the representation nearest pos. */
+static double ned_singular(const kins_params *p, const EmcPose *pos,
+                           EmcPose *nearest)
+{
+    double ph, th;
+    if (!(LEANS(p) && NOFADE(p)) || tram_check(p)) { return HUGE_VAL; }
+    tram_angles(p, 1, pos->a, pos->c, &ph, &th);
+    if (!isfinite(ph)) { return HUGE_VAL; }
+    if (nearest) {
+        *nearest = *pos;
+        tram_pose(p, -DA(p), 0.0, pos->a, pos->c, &nearest->a, &nearest->c);
+    }
+    return ph;
+}
+
 static int ned_jacobian(const kins_params *p, const double *joints,
                         const EmcPose *pos,
                         double jac[EMCMOT_MAX_JOINTS][EMCMOT_MAX_AXIS],
@@ -451,10 +471,16 @@ static int ned_jacobian(const kins_params *p, const double *joints,
     (void)joints; (void)iflags;
     if (TRAMMED(p)) {
         /* central differences of the inverse, as kins_util does for a
-           module without a Jacobian; tram 0/0 keeps the closed form */
+           module without a Jacobian; tram 0/0 keeps the closed form.
+           Near the C axis the A and C columns step a hundredth of the
+           distance to it (nearvert-2026-12-03): the 1e-3 step would span
+           the C' swing there and read a chord. */
         double qp[EMCMOT_MAX_JOINTS], qm[EMCMOT_MAX_JOINTS];
+        const double sd = ned_singular(p, pos, NULL);
+        const double hac = fmax(1e-12, fmin(KINS_JACOBIAN_STEP, 1e-2 * sd));
         int j;
         for (a = 0; a < EMCMOT_MAX_AXIS; a++) {
+            const double h = (a == 3 || a == 5) ? hac : KINS_JACOBIAN_STEP;
             EmcPose q = *pos;
             double *v[EMCMOT_MAX_AXIS] = { &q.tran.x, &q.tran.y, &q.tran.z,
                                            &q.a, &q.b, &q.c, &q.u, &q.v,
@@ -462,12 +488,12 @@ static int ned_jacobian(const kins_params *p, const double *joints,
             for (j = 0; j < EMCMOT_MAX_JOINTS; j++) {
                 qp[j] = qm[j] = joints ? joints[j] : 0.0;
             }
-            *v[a] += KINS_JACOBIAN_STEP;
+            *v[a] += h;
             if (ned_inverse(p, NULL, &q, qp, NULL, NULL)) { return -1; }
-            *v[a] -= 2 * KINS_JACOBIAN_STEP;
+            *v[a] -= 2 * h;
             if (ned_inverse(p, NULL, &q, qm, NULL, NULL)) { return -1; }
             for (j = 0; j < EMCMOT_MAX_JOINTS; j++) {
-                jac[j][a] = (qp[j] - qm[j]) / (2 * KINS_JACOBIAN_STEP);
+                jac[j][a] = (qp[j] - qm[j]) / (2 * h);
             }
         }
         return 0;
@@ -534,6 +560,8 @@ static const kins_ops ned_ops = {
     .tool     = ned_tool_frame,
     .native   = &TOOL_FRAME_SPINDLE,
     .jacobian = ned_jacobian,
+    .singular = ned_singular,
+    .singular_axes = (1u << 3) | (1u << 5),   /* A and C; B (the table) never */
     .slides   = 1,          /* the [AXIS_L] box is checked on the carriage */
 };
 
