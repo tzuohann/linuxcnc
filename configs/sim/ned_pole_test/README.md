@@ -75,4 +75,4 @@ Measured: joint C turns 72.3 deg in 3 ms, peak 48232 deg/s.
     G0 A20 C-71.348037
     M2
 
-Measured: joint A passes 0.004 deg from 0, joint C peak 44604 deg/s.
+Measured: joint A passes 0.004 deg from 0, joint C peak 44514 deg/s.
