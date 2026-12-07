@@ -1582,7 +1582,8 @@ int emcTrajSetTermCond(int cond, double tolerance)
 }
 
 int emcTrajLinearMove(const EmcPose& end, int type, double vel, double ini_maxvel, double acc, double ini_maxjerk,
-                      double vlimit_scale, int indexer_jnum)
+                      double vlimit_scale, int indexer_jnum,
+                      unsigned int tram_move, double tram_measure, double tram_kink)
 {
 #ifdef ISNAN_TRAP
     if (std::isnan(end.tran.x) || std::isnan(end.tran.y) || std::isnan(end.tran.z) ||
@@ -1606,6 +1607,9 @@ int emcTrajLinearMove(const EmcPose& end, int type, double vel, double ini_maxve
     emcmotCommand.ini_maxjerk = ini_maxjerk;
     emcmotCommand.vlimit_scale = vlimit_scale;
     emcmotCommand.turn = indexer_jnum;
+    emcmotCommand.tram_move = tram_move;
+    emcmotCommand.tram_measure = tram_measure;
+    emcmotCommand.tram_kink = tram_kink;
 
     return usrmotWriteEmcmotCommand(&emcmotCommand);
 }

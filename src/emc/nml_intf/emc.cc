@@ -1042,6 +1042,9 @@ void EMC_TRAJ_LINEAR_MOVE::update(CMS * cms)
     cms->update(vlimit_scale);
     cms->update(feed_mode);
     cms->update(indexer_jnum);
+    cms->update(tram_move);
+    cms->update(tram_measure);
+    cms->update(tram_kink);
 }
 
 /*

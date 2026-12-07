@@ -161,6 +161,16 @@ typedef struct {
     double kink_vel;        // Temporary way to store our calculation of maximum velocity we can handle if this segment is declared tangent with the next
     double kink_accel_reduce_prev; // How much to reduce the allowed tangential acceleration to account for the extra acceleration at an approximate tangent intersection.
     double kink_accel_reduce; // How much to reduce the allowed tangential acceleration to account for the extra acceleration at an approximate tangent intersection.
+    // ned tram layer: a piece of one cut-up dro move.  tram_move names the
+    // move (0: not a piece), target is then the piece's share of the move's
+    // own measure, so every piece of a move runs in the same units;
+    // tram_kink is the join with the piece before it: the largest change of
+    // any joint's rate per unit of that measure, over the joint's
+    // acceleration limit (s^2 per unit); tram_par_in: that join fell back
+    // to a parabolic blend
+    unsigned int tram_move;
+    double tram_kink;
+    int tram_par_in;
 
     double factor;
 

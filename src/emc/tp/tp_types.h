@@ -168,6 +168,12 @@ typedef struct {
 
     syncdio_t syncdio; //record tpSetDout's here
 
+    /* the ned tram layer's numbers for the next line only (tpSetTramPiece),
+       taken and cleared by tpAddLine */
+    unsigned int tram_move;
+    double tram_measure;
+    double tram_kink;
+
 } TP_STRUCT;
 
 

@@ -2011,7 +2011,10 @@ static int emcTaskIssueCommand(NMLmsg * cmd)
                                    emcTrajLinearMoveMsg->type, emcTrajLinearMoveMsg->vel,
                                    emcTrajLinearMoveMsg->ini_maxvel, emcTrajLinearMoveMsg->acc, emcTrajLinearMoveMsg->ini_maxjerk,
                                    emcTrajLinearMoveMsg->vlimit_scale,
-                                   emcTrajLinearMoveMsg->indexer_jnum);
+                                   emcTrajLinearMoveMsg->indexer_jnum,
+                                   emcTrajLinearMoveMsg->tram_move,
+                                   emcTrajLinearMoveMsg->tram_measure,
+                                   emcTrajLinearMoveMsg->tram_kink);
 	break;
 
     case EMC_TRAJ_JOINT_MOVE_TYPE: {

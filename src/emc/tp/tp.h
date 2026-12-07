@@ -55,6 +55,7 @@ int tpAddRigidTap(TP_STRUCT * const tp,
         unsigned char enables,
         double scale,
         struct state_tag_t tag);
+int tpSetTramPiece(TP_STRUCT * const tp, unsigned int move, double measure, double kink);
 int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
 	      double vel, double ini_maxvel, double acc, double ini_maxjerk,
               double vlimit_scale, unsigned char enables,

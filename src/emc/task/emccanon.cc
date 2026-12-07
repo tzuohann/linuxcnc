@@ -1898,8 +1898,10 @@ static bool tram_all_rates(const std::vector<TramPiece> &pcs, const TramPlan &pl
     return true;
 }
 
-// one piece to motion, as the line of its kind
-static void tram_send_piece(TramKind kind, int line_no, const StateTag &tag, const EmcPose &cmd, const TramRate &r)
+// one piece to motion, as the line of its kind; move, measure, kink: the
+// piece's place in a joined move (tram_join), move 0 for none
+static void tram_send_piece(TramKind kind, int line_no, const StateTag &tag, const EmcPose &cmd, const TramRate &r,
+                            unsigned int move = 0, double measure = 0.0, double kink = -1.0)
 {
     auto m = std::make_unique<EMC_TRAJ_LINEAR_MOVE>();
     const bool rapid = kind == TRAM_TRAVERSE || kind == TRAM_TOOLCHANGE;
@@ -1911,6 +1913,9 @@ static void tram_send_piece(TramKind kind, int line_no, const StateTag &tag, con
     m->acc = r.acc;
     m->ini_maxjerk = r.jerk;
     m->vlimit_scale = r.vscale;
+    m->tram_move = move;
+    m->tram_measure = measure;
+    m->tram_kink = kink;
     m->feed_mode = rapid ? 0 : canon.feed_mode;
     m->indexer_jnum = -1;
     switch (kind) {
@@ -1939,21 +1944,165 @@ static void tram_send_piece(TramKind kind, int line_no, const StateTag &tag, con
     if (old_feed_mode) { START_SPEED_FEED_SYNCH(canon.spindle_num, canon.linearFeedRate, 1); }
 }
 
+// The joined move.  The pieces of one cut-up dro move go to motion as one
+// move: each measured by its share of the dro move's length (its rates
+// scaled from its cmd length to that measure, exactly), so velocity carries
+// across a join, and named by one move number, so the planner lets them
+// meet as tangent junctions (tp.c tpTramJoin).  What a join does to the
+// joints is read here, where the kinematics is: for every joint the change
+// of its rate per unit of the measure across the join, over its
+// acceleration limit; the largest goes with the piece after the join.
+static unsigned int tram_move_seq;
+
+// p + s d, every axis
+static EmcPose tram_pose_step(const EmcPose &p, const EmcPose &d, double s)
+{
+    EmcPose q = p;
+    q.tran.x += s * d.tran.x; q.tran.y += s * d.tran.y; q.tran.z += s * d.tran.z;
+    q.a += s * d.a; q.b += s * d.b; q.c += s * d.c;
+    q.u += s * d.u; q.v += s * d.v; q.w += s * d.w;
+    return q;
+}
+
+// b - a, every axis
+static EmcPose tram_pose_diff(const EmcPose &b, const EmcPose &a)
+{
+    EmcPose d;
+    d.tran.x = b.tran.x - a.tran.x; d.tran.y = b.tran.y - a.tran.y; d.tran.z = b.tran.z - a.tran.z;
+    d.a = b.a - a.a; d.b = b.b - a.b; d.c = b.c - a.c;
+    d.u = b.u - a.u; d.v = b.v - a.v; d.w = b.w - a.w;
+    return d;
+}
+
+// the joints at pose p, the inverse iterated from the seed in q to a fixed
+// point, as kins_seed does
+static bool tram_joints_at(KinematicsUserContext *ctx, const EmcPose &p, double *q)
+{
+    for (int pass = 0; pass < 8; pass++) {
+        double prev[EMCMOT_MAX_JOINTS], worst = 0.0;
+        for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { prev[j] = q[j]; }
+        if (kinematicsUserInverse(ctx, &p, q) != 0) { return false; }
+        for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { worst = fmax(worst, fabs(q[j] - prev[j])); }
+        if (worst < 1e-12) { break; }
+    }
+    return true;
+}
+
+// kink[i] for the join between piece i-1 and piece i (kink[0] none, -1):
+// the rates by central differences along each piece's direction at the join
+static bool tram_kinks(const std::vector<TramPiece> &pcs, const std::vector<double> &meas, std::vector<double> &kink)
+{
+    KinematicsUserContext *ctx = kins_here();
+    if (!ctx) { return false; }
+    const double eps = 0.01;
+    double q[EMCMOT_MAX_JOINTS], held[EMCMOT_MAX_JOINTS];
+    // canon's joints (at the end of the move, tram_all_rates) are put back
+    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { held[j] = kins.joints[j]; }
+    kins_seed(ctx, &tram.cmd);
+    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { q[j] = kins.joints[j]; kins.joints[j] = held[j]; }
+    kink.assign(pcs.size(), -1.0);
+    EmcPose before = tram.cmd;
+    for (size_t i = 0; i + 1 < pcs.size(); i++) {
+        const EmcPose &p = pcs[i].cmd;
+        const EmcPose db = tram_pose_diff(p, before), da = tram_pose_diff(pcs[i + 1].cmd, p);
+        double b1[EMCMOT_MAX_JOINTS], b0[EMCMOT_MAX_JOINTS], a1[EMCMOT_MAX_JOINTS], a0[EMCMOT_MAX_JOINTS];
+        for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { b1[j] = b0[j] = a1[j] = a0[j] = q[j]; }
+        if (!tram_joints_at(ctx, tram_pose_step(p, db, eps), b1) || !tram_joints_at(ctx, tram_pose_step(p, db, -eps), b0)
+            || !tram_joints_at(ctx, tram_pose_step(p, da, eps), a1) || !tram_joints_at(ctx, tram_pose_step(p, da, -eps), a0)
+            || !tram_joints_at(ctx, p, q)) {
+            return false;
+        }
+        double worst = 0.0, wrb = 0.0, wra = 0.0;
+        int wj = -1;
+        for (int j = 0; j < kins.limits.joints; j++) {
+            const double lim = kins.limits.acc[j];
+            if (!(lim > 0.0) || lim >= SEGMENT_CAP_NONE) { continue; }
+            const double rb = (b1[j] - b0[j]) / (2.0 * eps * meas[i]);
+            const double ra = (a1[j] - a0[j]) / (2.0 * eps * meas[i + 1]);
+            if (fabs(ra - rb) / lim > worst) { worst = fabs(ra - rb) / lim; wj = j; wrb = rb; wra = ra; }
+        }
+        if (!std::isfinite(worst)) { return false; }
+        kink[i + 1] = worst;
+        if (kins.debug) {
+            fprintf(stderr, "canon tram join: piece %zu of %zu, measure %.6g, kink %.6g, joint %d rate %.6g -> %.6g\n",
+                    i + 1, pcs.size(), meas[i + 1], worst, wj, wrb, wra);
+        }
+        before = p;
+    }
+    return true;
+}
+
+// a dro move that turns A or C in more than one piece as a joined move:
+// the measures, the rates scaled to them and the kinks.  0 where it cannot
+// be (a piece motion would not run, a kink not read): the pieces then go
+// out as before, each in its own cmd measure, blended
+static unsigned int tram_join(const std::vector<TramPiece> &pcs, const TramPlan &plan, std::vector<TramRate> &rates,
+                              std::vector<double> &meas, std::vector<double> &kink)
+{
+    if (pcs.size() < 2 || !(plan.len_ext > 0.0)) { return 0; }
+    std::vector<TramRate> rs = rates;
+    EmcPose from = tram.cmd;
+    double f0 = 0.0;
+    meas.resize(pcs.size());
+    for (size_t i = 0; i < pcs.size(); i++) {
+        const double lm = tram_motion_length(from, pcs[i].cmd);
+        meas[i] = (pcs[i].f - f0) * plan.len_ext;
+        if (!(meas[i] >= 1e-9) || !(lm > 0.0) || !(rs[i].vel && rs[i].acc)) { return 0; }
+        const double s = meas[i] / lm;
+        rs[i].vel *= s;
+        rs[i].maxvel *= s;
+        rs[i].acc *= s;
+        rs[i].jerk *= s;
+        rs[i].vscale *= s;
+        from = pcs[i].cmd;
+        f0 = pcs[i].f;
+    }
+    if (!tram_kinks(pcs, meas, kink)) {
+        if (kins.debug) { fprintf(stderr, "canon tram join: kinks not read, move not joined\n"); }
+        return 0;
+    }
+    // every join of the move goes to the planner as a candidate tangent
+    // junction; tp.c tpTramJoin decides per join (TP_TRAM_JOIN_T guard, else
+    // the parabolic blend).  The debug print shows the same decision at feed
+    // scale 1, with TRAM_JOIN_T mirroring TP_TRAM_JOIN_T
+    if (kins.debug) {
+        static const double TRAM_JOIN_T = 0.010;
+        for (size_t i = 1; i < pcs.size(); i++) {
+            const double v = fmin(fmin(rs[i - 1].vel, rs[i - 1].maxvel), fmin(rs[i].vel, rs[i].maxvel));
+            const double kv = kink[i] > 0.0 ? fmin(v, TRAM_JOIN_T / kink[i]) : v;
+            const double vpar = sqrt(0.5 * fmin(rs[i - 1].acc, rs[i].acc) * fmin(meas[i - 1], meas[i]));
+            fprintf(stderr, "canon tram join: join %zu tangent %.6g parabolic %.6g -> %s\n", i, kv, vpar,
+                    kv >= fmin(vpar, v) ? "tangent" : "parabolic");
+        }
+    }
+    rates = rs;
+    if (++tram_move_seq == 0) { ++tram_move_seq; }
+    return tram_move_seq;
+}
+
 // the pieces of one dro move (never none) to motion; turns: the move turns A
-// or C, and ends at rest.  The planner gives the piece that stops its full
-// acceleration while the piece before it still blends into it (measured in
-// the sim: joint C at 1.5 times its limit), so that piece goes out at half
+// or C, and ends at rest.  A piece that stops while the piece before it
+// still blends into it parabolically needs half its acceleration (measured
+// in the sim: joint C at 1.5 times its limit with full): canon halves it
+// for a move in one piece (the blend from the move before) or one not
+// joined; in a joined move the planner halves it where its join falls back
+// to a parabolic blend
 static void tram_send_pieces(TramKind kind, int line_no, const StateTag &tag, const std::vector<TramPiece> &pcs,
-                             const std::vector<TramRate> &rates, bool turns)
+                             const std::vector<TramRate> &rates_in, bool turns, const TramPlan &plan)
 {
     const size_t last = pcs.size() - 1;
-    for (size_t i = 0; i < last; i++) { tram_send_piece(kind, line_no, tag, pcs[i].cmd, rates[i]); }
+    std::vector<TramRate> rates = rates_in;
+    std::vector<double> meas, kink;
+    const unsigned int move = turns ? tram_join(pcs, plan, rates, meas, kink) : 0;
+    for (size_t i = 0; i < last; i++) {
+        tram_send_piece(kind, line_no, tag, pcs[i].cmd, rates[i], move, move ? meas[i] : 0.0, move ? kink[i] : -1.0);
+    }
     TramRate r = rates[last];
     if (turns && tram_term_cond(true)) {
         tram.term_cond_due = true;
-        r.acc *= 0.5;
+        if (!move) { r.acc *= 0.5; }
     }
-    tram_send_piece(kind, line_no, tag, pcs[last].cmd, r);
+    tram_send_piece(kind, line_no, tag, pcs[last].cmd, r, move, move ? meas[last] : 0.0, move ? kink[last] : -1.0);
 }
 
 // a straight move from canon.endPoint to e (canon units) through the layer:
@@ -1998,7 +2147,7 @@ static bool tram_line(int line_no, const StateTag &tag, const double *e, TramKin
     std::vector<TramRate> rates;
     const bool fits = tram_all_rates(pcs, plan, rates);
     if (kins_dropped(line_no) || !fits) { return true; }
-    tram_send_pieces(kind, line_no, tag, pcs, rates, turns);
+    tram_send_pieces(kind, line_no, tag, pcs, rates, turns, plan);
     canonUpdateEndPoint(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
     tram_stand_at(pcs.back().cmd, pcs.back().dro.a, pcs.back().dro.c);
     return true;
@@ -3910,7 +4059,7 @@ static void tram_arc_cut(const TramArc &a, const std::vector<TramPiece> &pcs)
     const bool fits = tram_all_rates(pcs, plan, rates);
     if (kins_dropped(a.line_no) || !fits) { return; }
     canon.cartesian_move = 1;
-    tram_send_pieces(TRAM_ARC, a.line_no, _tag, pcs, rates, true);
+    tram_send_pieces(TRAM_ARC, a.line_no, _tag, pcs, rates, true, plan);
     canonUpdateEndPoint(a.endpt);
     tram_stand_at(pcs.back().cmd, pcs.back().dro.a, pcs.back().dro.c);
 }

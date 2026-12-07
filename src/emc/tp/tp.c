@@ -609,6 +609,22 @@ int tpSetAmax(TP_STRUCT * const tp, double aMax)
  * ids for each motion, call this before each motion you append and stick what
  * you want in here.
  */
+/**
+ * ned tram layer: the next line added is a piece of cut-up dro move `move`
+ * (0: not a piece), `measure` long in the move's own measure, `kink` its
+ * join with the piece before (see TC_STRUCT tram_kink).  For that one line.
+ */
+int tpSetTramPiece(TP_STRUCT * const tp, unsigned int move, double measure, double kink)
+{
+    if (0 == tp) {
+        return TP_ERR_FAIL;
+    }
+    tp->tram_move = move;
+    tp->tram_measure = measure;
+    tp->tram_kink = kink;
+    return TP_ERR_OK;
+}
+
 int tpSetId(TP_STRUCT * const tp, int id)
 {
 
@@ -2033,6 +2049,75 @@ STATIC int tpSetupTangent(TP_STRUCT const * const tp,
     }
 }
 
+/**
+ * ned tram layer: a segment whose join into it fell back to a parabolic
+ * blend runs at half acceleration while it is not itself parabolic (a
+ * parabolic one is halved by its own term condition), since the segment
+ * before it still decelerates into it.
+ */
+STATIC void tpTramParIn(TC_STRUCT * const tc)
+{
+    if (tc->tram_par_in && tc->term_cond != TC_TERM_COND_PARABOLIC) {
+        tc->kink_accel_reduce_prev = fmax(tc->kink_accel_reduce_prev, 0.5);
+    }
+}
+
+/**
+ * ned tram layer: the join between two segments where either is a piece of
+ * a cut-up dro move.  Pieces of the same move lie on one smooth joint path
+ * and meet as a tangent junction by default: the velocity carries across
+ * (they share one measure).  Guard: at the join every joint's speed may jump
+ * by at most TP_TRAM_JOIN_T seconds of its acceleration limit (tram_kink,
+ * from canon, is that jump per unit speed over the limit), so the speed
+ * through the join is held to TP_TRAM_JOIN_T / tram_kink.  Where that is
+ * slower than the parabolic blend the pieces get otherwise, the parabolic
+ * blend is kept, so no join is slower than in P.  A piece already running
+ * is left alone once set to stop or past half way.  The join overrides the piece's own term condition (stop,
+ * exact or parabolic): pieces of one move never carry a programmed stop
+ * between them.  Nothing else blends with a piece: no blend arc, no generic
+ * tangency (its measure is not X Y Z).
+ */
+#define TP_TRAM_JOIN_T 0.010
+STATIC void tpTramJoin(TC_STRUCT * const prev_tc, TC_STRUCT * const tc)
+{
+    const int same = tc->tram_move != 0 && prev_tc->tram_move == tc->tram_move && tc->tram_kink >= 0.0;
+
+    const int running = prev_tc->progress > 0.0 || prev_tc->currentvel > 0.0;
+    if (!same || (running && (prev_tc->term_cond != TC_TERM_COND_PARABOLIC
+                              || prev_tc->progress > prev_tc->target / 2.0))) {
+        // not one move, or the piece before is running and already set to
+        // stop (exact, e.g. flipped by tpCommitLoneStop) or past half way:
+        // its end and its acceleration stay as they are
+        if (same && prev_tc->term_cond == TC_TERM_COND_PARABOLIC) {
+            tc->tram_par_in = 1;
+            tpTramParIn(tc);
+        }
+        return;
+    }
+    const double v_max = fmin(tcGetMaxTargetVel(prev_tc, getMaxFeedScale(prev_tc)),
+                              tcGetMaxTargetVel(tc, getMaxFeedScale(tc)));
+    const double kink_vel = tc->tram_kink > 0.0 ? fmin(v_max, TP_TRAM_JOIN_T / tc->tram_kink) : v_max;
+    const double share = fmin(kink_vel * tc->tram_kink / TP_TRAM_JOIN_T, 1.0);
+    const double reduce = fmin(share, 0.25);
+
+    if (prev_tc->term_cond == TC_TERM_COND_PARABOLIC) {
+        const double a = fmin(prev_tc->maxaccel, tc->maxaccel);
+        const double v_par = pmSqrt(0.5 * a * fmin(prev_tc->target, tc->target));
+        if (kink_vel < fmin(v_par, v_max)) {
+            tp_debug_print("tram join %u: kink vel %f below parabolic %f, parabolic kept\n",
+                           tc->tram_move, kink_vel, v_par);
+            tc->tram_par_in = 1;
+            tpTramParIn(tc);
+            return;
+        }
+    }
+    tp_debug_print("tram join %u: tangent, kink vel %f of %f, accel reduce %f\n",
+                   tc->tram_move, kink_vel, v_max, reduce);
+    tcSetTermCond(prev_tc, tc, TC_TERM_COND_TANGENT);
+    tcSetKinkProperties(prev_tc, tc, kink_vel, reduce);
+    tpTramParIn(prev_tc);
+}
+
 static bool tpCreateBlendIfPossible(
         TP_STRUCT *tp,
         TC_STRUCT *prev_tc,
@@ -2091,6 +2176,10 @@ tc_blend_type_t tpHandleBlendArc(TP_STRUCT * const tp, TC_STRUCT * const tc) {
     if (prev_tc->motion_type == TC_JOINT) {
         // nothing blends with a joint interpolated segment
         tcSetTermCond(prev_tc, tc, TC_TERM_COND_STOP);
+        return NO_BLEND;
+    }
+    if (tc->tram_move || prev_tc->tram_move) {
+        tpTramJoin(prev_tc, tc);
         return NO_BLEND;
     }
     if (prev_tc->progress > prev_tc->target / 2.0) {
@@ -2245,6 +2334,14 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
             double vlimit_scale, unsigned char enables,
             char atspeed, int indexer_jnum, struct state_tag_t tag)
 {
+    // the tram layer's numbers are for this line only
+    const unsigned int tram_move = tp->tram_move;
+    const double tram_measure = tp->tram_measure;
+    const double tram_kink = tp->tram_kink;
+    tp->tram_move = 0;
+    tp->tram_measure = 0.0;
+    tp->tram_kink = -1.0;
+
     if (tpErrorCheck(tp) < 0) {
         return TP_ERR_FAIL;
     }
@@ -2283,6 +2380,13 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
         rtapi_print_msg(RTAPI_MSG_DBG,"failed to create line id %d, zero-length segment\n",tp->nextId);
         return TP_ERR_ZERO_LENGTH;
     }
+    if (tram_move && tram_measure >= TP_POS_EPSILON) {
+        // a piece of a cut-up dro move: measured in the move's own measure
+        // (the position follows progress / target along the line)
+        tc.target = tram_measure;
+        tc.tram_move = tram_move;
+        tc.tram_kink = tram_kink;
+    }
     tc.nominal_length = tc.target;
     tcClampVelocityByLength(&tc);
 
@@ -2295,6 +2399,8 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     handleModeChange(prev_tc, &tc);
     if (emcmotConfig->arcBlendEnable){
         tpHandleBlendArc(tp, &tc);
+    } else if (prev_tc && prev_tc->motion_type != TC_JOINT && (tc.tram_move || prev_tc->tram_move)) {
+        tpTramJoin(prev_tc, &tc);
     }
     tcFinalizeLength(prev_tc);
     tcFlagEarlyStop(prev_tc, &tc);
@@ -4816,6 +4922,7 @@ EXPORT_SYMBOL(tpAbort);
 EXPORT_SYMBOL(tpActiveDepth);
 EXPORT_SYMBOL(tpAddCircle);
 EXPORT_SYMBOL(tpAddLine);
+EXPORT_SYMBOL(tpSetTramPiece);
 EXPORT_SYMBOL(tpAddJointLine);
 EXPORT_SYMBOL(tpGetGoalPos);
 EXPORT_SYMBOL(tpGetJointPos);

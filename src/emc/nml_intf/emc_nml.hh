@@ -706,7 +706,10 @@ class EMC_TRAJ_LINEAR_MOVE:public EMC_TRAJ_CMD_MSG {
         ini_maxjerk(0.0),
         vlimit_scale(1.0),
         feed_mode(0),
-        indexer_jnum(0)
+        indexer_jnum(0),
+        tram_move(0),
+        tram_measure(0.0),
+        tram_kink(-1.0)
     {};
 
     // For internal NML/CMS use only.
@@ -720,6 +723,9 @@ class EMC_TRAJ_LINEAR_MOVE:public EMC_TRAJ_CMD_MSG {
     double vlimit_scale;        // see emcmot_command_t
     int feed_mode;
     int indexer_jnum;
+    unsigned int tram_move;     // see emcmot_command_t
+    double tram_measure;
+    double tram_kink;
 };
 
 class EMC_TRAJ_CIRCULAR_MOVE:public EMC_TRAJ_CMD_MSG {

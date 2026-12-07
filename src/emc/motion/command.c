@@ -1196,6 +1196,8 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 
 	    /* append it to the emcmotInternal->coord_tp */
 	    tpSetId(&emcmotInternal->coord_tp, emcmotCommand->id);
+	    tpSetTramPiece(&emcmotInternal->coord_tp, emcmotCommand->tram_move,
+			   emcmotCommand->tram_measure, emcmotCommand->tram_kink);
 	    int res_addline = tpAddLine(&emcmotInternal->coord_tp,
 					emcmotCommand->pos,
 					emcmotCommand->motion_type,
