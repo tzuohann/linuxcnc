@@ -35,6 +35,7 @@
 #include <math.h>
 
 #include "config.h"  /* EMC2_RTLIB_DIR, MODULE_EXT */
+#include "ned_tram.h" /* the head tram, for kinematicsUserSetTram() */
 
 typedef int (*kins_describe_fn)(const char *coordinates, const char *sparm,
                                 kins_module_info *info);
@@ -67,6 +68,11 @@ struct KinematicsUserContext {
     int hold;                            /* kinematicsUserHoldPins() */
     int held;                            /* and the pins read since */
     double last_joints[EMCMOT_MAX_JOINTS]; /* what the last inverse found */
+    /* kinematicsUserSetTram(): the module seen through the head tram, so
+       the poses are the real tool (dro) */
+    int tram_on;
+    double tram[4];                      /* tx ty da phi, deg */
+    int tram_param[4];                   /* pivot-length azimuth-offset tilt-sign tool-length */
 };
 
 /* ========================================================================
@@ -403,6 +409,80 @@ static int load_module(KinematicsUserContext *ctx,
 }
 
 /* ========================================================================
+ * The head tram around the module (see ned_tram.h, "THE TRAM LAYER")
+ *
+ * The interpreter reasons in dro terms, the real tool, while the module
+ * knows no tram.  With kinematicsUserSetTram() the context maps jnt <-> dro:
+ *   forward     jnt -> cmd (the module) -> tram -> dro
+ *   inverse     dro -> tram^-1 (seeded by the joints handed in) -> cmd -> jnt
+ *   tool frame  the module's at the joints shifted by dA, phi, turned by T
+ * The Jacobian is not offered through it.
+ * ======================================================================== */
+
+static void tram_of_ctx(const KinematicsUserContext *ctx, ned_tram *t)
+{
+    t->pivot = ctx->params.geometry[ctx->tram_param[0]];
+    t->az    = ctx->params.geometry[ctx->tram_param[1]];
+    t->sgn   = ctx->params.geometry[ctx->tram_param[2]];
+    t->tool  = ctx->params.geometry[ctx->tram_param[3]];
+    t->tx = ctx->tram[0];
+    t->ty = ctx->tram[1];
+    t->da = ctx->tram[2];
+    t->phi = ctx->tram[3];
+}
+
+static int tool_frame_of(KinematicsUserContext *ctx, const double *joint, PmRotationMatrix *rot,
+                         const KINEMATICS_FORWARD_FLAGS *fflags)
+{
+    const kins_ops *ops = ctx->info.ops[ctx->ktype];
+    double j[EMCMOT_MAX_JOINTS];
+    ned_tram t;
+    int i, r;
+
+    if (!ctx->tram_on) {
+        return kinsOpsToolFrame(ops, &ctx->params, &ctx->scratch, joint, rot, fflags);
+    }
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) j[i] = joint[i];
+    j[ctx->params.joint_of_axis[3]] += ctx->tram[2];
+    j[ctx->params.joint_of_axis[5]] += ctx->tram[3];
+    r = kinsOpsToolFrame(ops, &ctx->params, &ctx->scratch, j, rot, fflags);
+    if (r != 0) return r;
+    tram_of_ctx(ctx, &t);
+    ned_tram_turn_frame(&t, rot);
+    return 0;
+}
+
+int kinematicsUserSetTram(KinematicsUserContext* ctx, const double* tram)
+{
+    static const char *names[4] = { "pivot-length", "azimuth-offset", "tilt-sign", "tool-length" };
+    ned_tram t;
+    int i, k;
+
+    if (!ctx || !ctx->initialized || ctx->rt_only) return -1;
+    if (!tram) {
+        ctx->tram_on = 0;
+        return 0;
+    }
+    for (k = 0; k < 4; k++) {
+        ctx->tram_param[k] = -1;
+        for (i = 0; i < ctx->info.nparams; i++) {
+            if (ctx->info.params[i].dir != KINS_OUT && !strcmp(ctx->info.params[i].name, names[k])) {
+                ctx->tram_param[k] = i;
+            }
+        }
+        if (ctx->tram_param[k] < 0) return -1;
+    }
+    if (ctx->params.joint_of_axis[3] < 0 || ctx->params.joint_of_axis[5] < 0) return -1;
+    for (k = 0; k < 4; k++) {
+        if (!isfinite(tram[k])) return -1;
+        ctx->tram[k] = tram[k];
+    }
+    tram_of_ctx(ctx, &t);
+    ctx->tram_on = ned_tram_active(&t);
+    return 0;
+}
+
+/* ========================================================================
  * Public API
  * ======================================================================== */
 
@@ -512,7 +592,23 @@ int kinematicsUserInverse(KinematicsUserContext* ctx,
     for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
         j[i] = (i < ctx->num_joints) ? joints[i] : 0.0;
     }
-    if (kinsOpsInverse(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch,
+    if (ctx->tram_on) {
+        /* dro -> cmd, seeded by the joints handed in */
+        ned_tram t;
+        ned_tram_pt d = { world->tran.x, world->tran.y, world->tran.z, world->a, world->c }, c;
+        ned_tram_seed sd;
+        EmcPose w = *world;
+        tram_of_ctx(ctx, &t);
+        sd.a_cmd = j[ctx->params.joint_of_axis[3]];
+        sd.c_cmd = j[ctx->params.joint_of_axis[5]];
+        sd.a_dro = sd.c_dro = NAN;
+        if (ned_tram_inv(&t, &d, &sd, &c) != 0) return -1;
+        w.tran.x = c.x; w.tran.y = c.y; w.tran.z = c.z; w.a = c.a; w.c = c.c;
+        if (kinsOpsInverse(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch,
+                           &w, j, &iflags, &fflags) != 0) {
+            return -1;
+        }
+    } else if (kinsOpsInverse(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch,
                        world, j, &iflags, &fflags) != 0) {
         return -1;
     }
@@ -542,6 +638,25 @@ int kinematicsUserForward(KinematicsUserContext* ctx,
     if (!ctx->info.ops[ctx->ktype]->fwd_iterates) {
         memset(world, 0, sizeof(*world));
     }
+    if (ctx->tram_on) {
+        /* the module's cmd pose -> dro, in the form nearest the pose the
+           module was handed (A0 C0 unless its forward iterates) */
+        ned_tram t;
+        ned_tram_pt c, d;
+        ned_tram_seed sd;
+        int r;
+        sd.a_cmd = sd.c_cmd = NAN;
+        sd.a_dro = world->a;
+        sd.c_dro = world->c;
+        r = kinsOpsForward(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch,
+                           j, world, &fflags, &iflags);
+        if (r != 0) return r;
+        tram_of_ctx(ctx, &t);
+        c.x = world->tran.x; c.y = world->tran.y; c.z = world->tran.z; c.a = world->a; c.c = world->c;
+        if (ned_tram_fwd(&t, &c, &sd, &d) != 0) return -1;
+        world->tran.x = d.x; world->tran.y = d.y; world->tran.z = d.z; world->a = d.a; world->c = d.c;
+        return 0;
+    }
     return kinsOpsForward(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch,
                           j, world, &fflags, &iflags);
 }
@@ -555,7 +670,7 @@ int kinematicsUserJacobian(KinematicsUserContext* ctx,
     double j[EMCMOT_MAX_JOINTS];
 
     if (!ctx || !ctx->initialized || !world || !J) return -1;
-    if (ctx->rt_only) return -1;
+    if (ctx->rt_only || ctx->tram_on) return -1;
 
     refresh(ctx);
     /* the joints at this pose, on the branch the last inverse was on */
@@ -578,7 +693,7 @@ int kinematicsUserJacobianAt(KinematicsUserContext* ctx,
     int r, a;
 
     if (!ctx || !ctx->initialized || !joints || !world || !J) return -1;
-    if (ctx->rt_only) return -1;
+    if (ctx->rt_only || ctx->tram_on) return -1;
 
     refresh(ctx);
     for (r = 0; r < KINEMATICS_USER_MAX_JOINTS; r++) j[r] = joints[r];
@@ -590,27 +705,6 @@ int kinematicsUserJacobianAt(KinematicsUserContext* ctx,
         for (a = 0; a < AXIS_COUNT; a++) J[r][a] = jac[r][a];
     }
     return 0;
-}
-
-double kinematicsUserSingular(KinematicsUserContext* ctx, const EmcPose* pos,
-                              EmcPose* nearest)
-{
-    const kins_ops *ops;
-
-    if (!ctx || !ctx->initialized || !pos || ctx->rt_only) return HUGE_VAL;
-    ops = ctx->info.ops[ctx->ktype];
-    if (!ops || !ops->singular) return HUGE_VAL;
-    refresh(ctx);
-    return ops->singular(&ctx->params, pos, nearest);
-}
-
-unsigned kinematicsUserSingularAxes(KinematicsUserContext* ctx)
-{
-    const kins_ops *ops;
-
-    if (!ctx || !ctx->initialized || ctx->rt_only) return 0;
-    ops = ctx->info.ops[ctx->ktype];
-    return (ops && ops->singular) ? ops->singular_axes : 0;
 }
 
 int kinematicsUserIsIdentity(KinematicsUserContext* ctx)
@@ -661,6 +755,26 @@ const kins_params* kinematicsUserParams(KinematicsUserContext* ctx)
     return &ctx->params;
 }
 
+int kinematicsUserParamValue(KinematicsUserContext* ctx, const char* name,
+                             double* value)
+{
+    int i;
+
+    if (!ctx || !ctx->initialized || ctx->rt_only || !name || !value) return -1;
+    for (i = 0; i < ctx->info.nparams; i++) {
+        const kins_param_desc *d = &ctx->info.params[i];
+        int c;
+        if (d->dir == KINS_OUT || strcmp(d->name, name) != 0) continue;
+        c = ctx->pin_of_param[i];
+        if (c >= 0 && pin_value(ctx->pin_name[c], hal_type_of(d->type), value) == 0) {
+            return 0;
+        }
+        *value = ctx->params.geometry[i];
+        return 0;
+    }
+    return -1;
+}
+
 int kinematicsUserIsRtOnly(KinematicsUserContext* ctx)
 {
     if (!ctx || !ctx->initialized) return 1;
@@ -690,8 +804,7 @@ static int frame_work(const double *joint, PmRotationMatrix *rot,
 static int frame_tool(const double *joint, PmRotationMatrix *rot,
                       const KINEMATICS_FORWARD_FLAGS *fflags)
 {
-    KinematicsUserContext *ctx = frame_ctx;
-    return kinsOpsToolFrame(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch, joint, rot, fflags);
+    return tool_frame_of(frame_ctx, joint, rot, fflags);
 }
 
 static void pad_joints(KinematicsUserContext *ctx, const double *in, double *out)
@@ -723,7 +836,7 @@ int kinematicsUserToolFrame(KinematicsUserContext* ctx, const double* joints,
     if (!ctx || !ctx->initialized || ctx->rt_only || !joints || !rot) return -1;
     refresh(ctx);
     pad_joints(ctx, joints, j);
-    return kinsOpsToolFrame(ctx->info.ops[ctx->ktype], &ctx->params, &ctx->scratch, j, rot, &fflags);
+    return tool_frame_of(ctx, j, rot, &fflags);
 }
 
 /* ------------------------------------------------------------------------

@@ -1068,6 +1068,13 @@ extern double GET_EXTERNAL_POSITION_W();
 // an iterative inverse needs somewhere to start.  Zero when the caller
 // has no machine to ask.
 extern int GET_EXTERNAL_JOINT_POSITIONS(double *joints, int max);
+// The joints the read-ahead puts the machine in at the interpreter's point
+// (the kins inverse of the tram layer's cmd point), up to max; how many,
+// zero where the canon predicts none.
+extern int GET_EXTERNAL_PREDICTED_JOINTS(double *joints, int max);
+// The tram the canon's tram layer maps with (ned_tram.h), TRAM_X TRAM_Y
+// TRAM_DA TRAM_PHI (deg): 1 while the layer is in force, 0 where there is none.
+extern int GET_EXTERNAL_TRAM(double tram[4]);
 
 
 // Returns the position of the specified axis at the last probe trip,

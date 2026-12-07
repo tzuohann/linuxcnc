@@ -110,6 +110,11 @@ EMC_TRAJ_STAT::EMC_TRAJ_STAT()
     switchkins_type(0),
     switchkins_seq(0),
     switchkins_changed(false),
+    cmd_position{},
+    cmd_actual_position{},
+    cmd_probed_position{},
+    tram{},
+    tram_active(false),
     tag()
 {
     // -1 = nothing known yet; a zero here would read as "types exist

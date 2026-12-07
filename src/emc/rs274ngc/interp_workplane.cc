@@ -695,6 +695,7 @@ int Interp::convert_work_plane(int g_code, block_pointer block, setup_pointer s)
 #include <posemath.h>
 #include <hal.h>
 #include <kinematics_user.h>
+#include "ned_tram.h"
 
 #define KINS_CTX(s) ((KinematicsUserContext *)(s)->kins_ctx)
 
@@ -777,6 +778,14 @@ int Interp::kins_context(setup_pointer s, void **out)
          _("kinematics module %s cannot be evaluated outside realtime"), s->kins_module);
     CHKS((kinematicsUserSetType(ctx, s->kins_type) != 0),
          _("kinematics type %d is not available outside realtime"), s->kins_type);
+    // the interpreter reasons in dro terms (the real tool), so its context
+    // maps jnt <-> dro with the tram canon has in force now (ned_tram.h)
+    {
+        double tram[4];
+        const bool on = GET_EXTERNAL_TRAM(tram) > 0;
+        CHKS((kinematicsUserSetTram(ctx, on ? tram : NULL) != 0),
+             _("kinematics module %s cannot carry the [TRAM] tram"), s->kins_module);
+    }
     // with the tool offset the program is under here, not the one motion
     // has reached: the interpreter runs ahead of motion
     kins_set_tool(ctx, &s->tool_offset);
@@ -874,6 +883,17 @@ int Interp::current_joints(setup_pointer s, void *vctx, double *joints)
     seeded = pose;
     if (kinematicsUserForward(ctx, joints, &seeded) == 0 && same_pose(&pose, &seeded)) {
         return INTERP_OK;
+    }
+    // the joints canon's read-ahead has the machine in here, before the ones
+    // it stands in now
+    n = GET_EXTERNAL_PREDICTED_JOINTS(standing, EMCMOT_MAX_JOINTS);
+    if (n > 0) {
+        for (i = 0; i < n; i++) { joints[i] = standing[i]; }
+        seeded = pose;
+        if (kinematicsUserForward(ctx, joints, &seeded) == 0 && same_pose(&pose, &seeded)) {
+            for (i = 0; i < EMCMOT_MAX_JOINTS; i++) { s->kins_seed[i] = joints[i]; }
+            return INTERP_OK;
+        }
     }
     n = GET_EXTERNAL_JOINT_POSITIONS(standing, EMCMOT_MAX_JOINTS);
     for (i = 0; i < n; i++) { joints[i] = standing[i]; }
@@ -1062,6 +1082,17 @@ int Interp::tool_offset_point(setup_pointer s, const EmcPose *offset, const doub
     kins_set_tool(ctx, offset);
     CHKS((kinematicsUserForward(ctx, joints, point) != 0),
          _("the kinematics cannot place the tool from the joints after the tool offset change"));
+    // under the tram layer the joints stay, so the tool direction stays: the
+    // point keeps the form of A and C the program stands at (the forward
+    // names the one nearest A0 C0)
+    {
+        double tram[4];
+        if (GET_EXTERNAL_TRAM(tram) > 0) {
+            EmcPose now;
+            current_machine_pose(s, &now);
+            ned_tram_nearest_form(point->a, point->c, now.a, now.c, &point->a, &point->c);
+        }
+    }
     // the machine stays on these joints
     for (i = 0; i < EMCMOT_MAX_JOINTS; i++) { s->kins_seed[i] = joints[i]; }
     *known = true;

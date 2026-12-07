@@ -1763,6 +1763,11 @@ void EMC_TRAJ_STAT::update(CMS * cms)
     cms->update(switchkins_seq);
     cms->update(switchkins_changed);
     cms->update(switchkins_flags, SWITCHKINS_MAX_TYPES);
+    EmcPose_update(cms, &cmd_position);
+    EmcPose_update(cms, &cmd_actual_position);
+    EmcPose_update(cms, &cmd_probed_position);
+    cms->update(tram, 5);
+    cms->update(tram_active);
 }
 
 /*

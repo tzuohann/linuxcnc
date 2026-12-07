@@ -43,6 +43,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include "ned_tram.h"
 
 using namespace linuxcnc;
 
@@ -1367,6 +1368,33 @@ static PyObject *Stat_probed(pyStatChannel *s, void *) {
     return pose(s->status.motion.traj.probedPosition);
 }
 
+// Under the tram layer (ned_tram.h) position, actual_position and probed_position
+// are dro (the real tool, what a program names); these are motion's own poses,
+// cmd, and the tram the layer maps with.  Without the layer the two sets are equal.
+static PyObject *Stat_cmd_position(pyStatChannel *s, void *) {
+    return pose(s->status.motion.traj.cmd_position);
+}
+
+static PyObject *Stat_cmd_actual_position(pyStatChannel *s, void *) {
+    return pose(s->status.motion.traj.cmd_actual_position);
+}
+
+static PyObject *Stat_cmd_probed_position(pyStatChannel *s, void *) {
+    return pose(s->status.motion.traj.cmd_probed_position);
+}
+
+static PyObject *Stat_tram(pyStatChannel *s, void *) {
+    PyObject *res = PyTuple_New(5);
+    for (int i = 0; i < 5; i++) {
+        PyTuple_SET_ITEM(res, i, PyFloat_FromDouble(s->status.motion.traj.tram[i]));
+    }
+    return res;
+}
+
+static PyObject *Stat_tram_active(pyStatChannel *s, void *) {
+    return PyBool_FromLong(s->status.motion.traj.tram_active);
+}
+
 static PyObject *Stat_activegcodes(pyStatChannel *s, void *) {
     return int_array(s->status.task.activeGCodes, ACTIVE_G_CODES);
 }
@@ -1654,6 +1682,11 @@ static PyGetSetDef Stat_getsetlist[] = {
     {(char*)"joint_position", (getter)Stat_joint_position, NULL, NULL, NULL},
     {(char*)"joint_actual_position", (getter)Stat_joint_actual, NULL, NULL, NULL},
     {(char*)"probed_position", (getter)Stat_probed, NULL, NULL, NULL},
+    {(char*)"cmd_position", (getter)Stat_cmd_position, NULL, NULL, NULL},
+    {(char*)"cmd_actual_position", (getter)Stat_cmd_actual_position, NULL, NULL, NULL},
+    {(char*)"cmd_probed_position", (getter)Stat_cmd_probed_position, NULL, NULL, NULL},
+    {(char*)"tram", (getter)Stat_tram, NULL, NULL, NULL},
+    {(char*)"tram_active", (getter)Stat_tram_active, NULL, NULL, NULL},
     {(char*)"settings", (getter)Stat_activesettings, (setter)NULL,
         (char*)"This is an array containing the Interp active settings: sequence number,\n"
         "feed rate, spindle speed, and G64 blend and naive CAM tolerances.", NULL
@@ -3362,8 +3395,69 @@ static PyTypeObject PositionLoggerType = {
 };
 #pragma GCC diagnostic pop
 
+// The head tram of ned_tram.h for python: the one copy of the math.
+// head = (pivot, tool, az, sgn, tx, ty, da, phi); jnt = joints (X, Y, Z, A, C).
+static bool tram_head_arg(PyObject *o, ned_tram *t) {
+    return PyArg_ParseTuple(o, "dddddddd;head = (pivot, tool, az, sgn, tx, ty, da, phi)",
+                            &t->pivot, &t->tool, &t->az, &t->sgn, &t->tx, &t->ty, &t->da, &t->phi);
+}
+
+static bool tram_pt_arg(PyObject *o, ned_tram_pt *p) {
+    return PyArg_ParseTuple(o, "ddddd;a point is (x, y, z, a, c)", &p->x, &p->y, &p->z, &p->a, &p->c);
+}
+
+static PyObject *tram_pt_result(int rc, const ned_tram_pt &p) {
+    if (rc != 0) {
+        PyErr_SetString(PyExc_ValueError, "the tram cannot map the point: the result is not finite");
+        return NULL;
+    }
+    return Py_BuildValue("(ddddd)", p.x, p.y, p.z, p.a, p.c);
+}
+
+static PyObject *pytram_dro_of_jnt(PyObject * /*self*/, PyObject *args) {
+    PyObject *head, *jnt;
+    ned_tram t;
+    ned_tram_pt cmd, dro;
+    ned_tram_seed seed = { NAN, NAN, NAN, NAN };
+    if (!PyArg_ParseTuple(args, "O!O!|dd", &PyTuple_Type, &head, &PyTuple_Type, &jnt, &seed.a_dro, &seed.c_dro)
+        || !tram_head_arg(head, &t) || !tram_pt_arg(jnt, &cmd)) { return NULL; }
+    ned_tram_cmd_of_jnt(&t, &cmd);
+    return tram_pt_result(ned_tram_fwd(&t, &cmd, &seed, &dro), dro);
+}
+
+static PyObject *pytram_jnt_of_dro(PyObject * /*self*/, PyObject *args) {
+    PyObject *head, *pt;
+    ned_tram t;
+    ned_tram_pt dro, cmd;
+    ned_tram_seed seed = { NAN, NAN, NAN, NAN };
+    if (!PyArg_ParseTuple(args, "O!O!dd", &PyTuple_Type, &head, &PyTuple_Type, &pt, &seed.a_cmd, &seed.c_cmd)
+        || !tram_head_arg(head, &t) || !tram_pt_arg(pt, &dro)) { return NULL; }
+    const int rc = ned_tram_inv(&t, &dro, &seed, &cmd);
+    ned_tram_jnt_of_cmd(&t, &cmd);
+    return tram_pt_result(rc, cmd);
+}
+
+static PyObject *pytram_tool_of_jnt(PyObject * /*self*/, PyObject *args) {
+    PyObject *head;
+    ned_tram t;
+    ned_tram_pt cmd = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    PmCartesian dir, tip, vec;
+    if (!PyArg_ParseTuple(args, "O!dd", &PyTuple_Type, &head, &cmd.a, &cmd.c) || !tram_head_arg(head, &t)) {
+        return NULL;
+    }
+    ned_tram_real_tool(&t, &cmd, &dir, &tip);
+    ned_tram_real_vec(&t, cmd.a, cmd.c, &vec);
+    return Py_BuildValue("((ddd)(ddd))", dir.x, dir.y, dir.z, vec.x, vec.y, vec.z);
+}
+
 static PyMethodDef emc_methods[] = {
 #define METH(name, doc) { #name, (PyCFunction) py##name, METH_VARARGS, doc }
+METH(tram_dro_of_jnt, "tram_dro_of_jnt(head, jnt[, seed_a, seed_c]) -> dro (x, y, z, a, c): the real tool at joints; "
+                      "A, C in the form nearest the seed dro A, C. head = (pivot, tool, az, sgn, tx, ty, da, phi)"),
+METH(tram_jnt_of_dro, "tram_jnt_of_dro(head, dro, seed_a, seed_c) -> jnt (x, y, z, a, c): the joints that put the real "
+                      "tool on dro, the shorter joint move from the joints cur_a, cur_c"),
+METH(tram_tool_of_jnt, "tram_tool_of_jnt(head, a, c) -> ((dx, dy, dz), (rx, ry, rz)): the real tool direction and "
+                       "the pivot -> tip vector at joints a, c"),
 METH(draw_lines, "Retired: no longer draws, use rs274.glcanon_scene"),
 METH(draw_dwells, "Retired: no longer draws, use rs274.glcanon_scene"),
 METH(line9, "Retired: no longer draws, use rs274.glcanon_scene"),

@@ -65,11 +65,13 @@
 #include "tooldata/tooldata.hh"
 #include <axis_kinds.hh>
 #include <algorithm>
+#include <vector>
 #include <unistd.h>		// getpid()
 #include <hal.h>
 #include <inifile.hh>
 #include <kinematics_user.h>
 #include <segment_cap.hh>
+#include "ned_tram.h"
 
 using namespace linuxcnc;
 
@@ -462,6 +464,8 @@ static void canonUpdateEndPoint(const CANON_POSITION & pos)
     canon.endPoint = pos;
 }
 
+static void tram_sync(EmcPose cmd, const EmcPose &dro);
+
 /* External call to update the canon end point.
    Called by emctask during skipping of lines (run-from-line) */
 void CANON_UPDATE_END_POINT(double x, double y, double z, 
@@ -471,6 +475,9 @@ void CANON_UPDATE_END_POINT(double x, double y, double z,
     canonUpdateEndPoint(FROM_PROG_LEN(x),FROM_PROG_LEN(y),FROM_PROG_LEN(z),
 			FROM_PROG_AX(AXIS_A, a),FROM_PROG_AX(AXIS_B, b),FROM_PROG_AX(AXIS_C, c),
 			FROM_PROG_AX(AXIS_U, u),FROM_PROG_AX(AXIS_V, v),FROM_PROG_AX(AXIS_W, w));
+    // task hands the actual position (dro) on a run from a line; the cmd
+    // point is motion's own actual pose
+    tram_sync(emcStatus->motion.traj.cmd_actual_position, to_ext_pose(canon.endPoint));
 }
 
 static double toExtVel(double vel) {
@@ -884,7 +891,9 @@ static double getStraightJerk(double x, double y, double z,
 // dropped one began, and task fails the line with the reason.
 //----------------------------------------------------------------------
 
-// where a joint would leave its travel along a segment, joint -1 for nowhere
+// where a joint would leave its travel along a segment, joint -1 for
+// nowhere; KINS_TRAVEL_LAYER marks a move the tram layer refused itself
+enum { KINS_TRAVEL_LAYER = -2 };
 struct KinsTravel {
     int joint;
     int side;                   // 1 past MAX_LIMIT, -1 past MIN_LIMIT
@@ -989,6 +998,246 @@ static KinematicsUserContext *kins_here(void)
     return kins.ctx;
 }
 
+//----------------------------------------------------------------------
+// The tram layer: the lean of ned's head, applied before planning.  The
+// frames (dro, cmd, jnt), the two maps and where each is applied are laid
+// out in ned_tram.h, "THE TRAM LAYER -- start here".
+//
+// This file holds the layer's state (below), its status side (TRAM_STATUS)
+// and its sending side (tram_line and the functions around it).  Motion,
+// its planner and the joint caps here work on cmd points; canon.endPoint
+// and everything the interpreter sees are dro.
+// [TRAM] gives TRAM_X TRAM_Y TRAM_DA TRAM_PHI and TRAM_PATH_TOL, the deg of
+// tool direction a move's pieces may stray from the dro path.  The pivot,
+// the azimuth offset and the tilt sign are the kins' own pins; the tool
+// length is the offset in force.
+//----------------------------------------------------------------------
+static struct {
+    bool read;                  // [TRAM] read, once
+    bool configured;            // a non-zero tram
+    bool bad;                   // unusable: every move is refused, never run without the tram
+    char why[256];              // the reason of the refusal standing or last raised
+    double tx, ty, da, phi;     // deg
+    double path_tol;            // deg, TRAM_PATH_TOL
+    // where canon stands (canon.endPoint, dro): the cmd point there, in
+    // external units, and the (cmd A/C, dro A/C) pair, the seed of the next
+    // tram^-1
+    bool cmd_valid;
+    EmcPose cmd;
+    ned_tram_seed seed;
+    // the programmed term condition is due before the next move (tram_term_cond)
+    bool term_cond_due;
+    // the status maps, each seeded by its own previous answer
+    ned_tram_seed live_pos, live_act;
+} tram = {};
+
+static const char TRAM_BAD_TAIL[] = " -- every move is refused until LinuxCNC is restarted";
+
+// the layer cannot be trusted from here on: nothing moves until a restart
+static void tram_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void tram_fail(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tram.why, sizeof(tram.why), fmt, ap);
+    va_end(ap);
+    tram.bad = true;
+    log_error("canon: {}{}\n", tram.why, TRAM_BAD_TAIL);
+}
+
+static void tram_read_ini(void)
+{
+    if (tram.read) { return; }
+    tram.read = true;
+    tram.live_pos.a_cmd = tram.live_pos.c_cmd = NAN;
+    tram.live_pos.a_dro = tram.live_pos.c_dro = NAN;
+    tram.live_act = tram.live_pos;
+    linuxcnc::IniFile ini(emc_inifile);
+    if (!ini) {
+        // whether the ini holds a tram is unknown
+        tram_fail("the INI file %s cannot be read, so [TRAM] is unknown", emc_inifile);
+        return;
+    }
+    static const char *keys[4] = {"TRAM_X", "TRAM_Y", "TRAM_DA", "TRAM_PHI"};
+    double v[4];
+    int given = 0;
+    bool finite = true;
+    for (int i = 0; i < 4; i++) {
+        auto got = ini.findReal(keys[i], "TRAM");
+        v[i] = got ? *got : 0.0;
+        if (got) { given++; }
+        if (!std::isfinite(v[i])) { finite = false; }
+    }
+    auto tol = ini.findReal("TRAM_PATH_TOL", "TRAM");
+    if (given == 0 && !tol) { return; }         // no [TRAM]: no layer
+    tram.tx = v[0]; tram.ty = v[1]; tram.da = v[2]; tram.phi = v[3];
+    tram.path_tol = tol ? *tol : NAN;
+    ned_tram given_tram = {};
+    given_tram.tx = v[0]; given_tram.ty = v[1]; given_tram.da = v[2]; given_tram.phi = v[3];
+    tram.configured = ned_tram_active(&given_tram);
+    if (given != 4 || !finite) {
+        tram_fail("[TRAM] needs TRAM_X, TRAM_Y, TRAM_DA and TRAM_PHI, each a number");
+    } else if (hypot(tram.tx, tram.ty) > 1.0 || fabs(tram.da) > 5.0 || fabs(tram.phi) > 5.0) {
+        tram_fail("[TRAM] out of range: |TRAM_X, TRAM_Y| %.4f > 1 deg or |TRAM_DA|, |TRAM_PHI| > 5 deg",
+                  hypot(tram.tx, tram.ty));
+    } else if (tram.configured && !(std::isfinite(tram.path_tol) && tram.path_tol > 0.0 && tram.path_tol <= 0.1)) {
+        tram_fail("[TRAM] TRAM_PATH_TOL must be a number in (0, 0.1] deg with a tram");
+    } else if (tram.configured) {
+        log_info("canon: tram layer: TRAM_X {} TRAM_Y {} TRAM_DA {} TRAM_PHI {} TRAM_PATH_TOL {}\n",
+                 tram.tx, tram.ty, tram.da, tram.phi, tram.path_tol);
+    }
+}
+
+// the head with the tool given (external units): false where there is no
+// layer (no tram, an identity kinematics) and where it is unusable
+// (tram.bad; a tram on a module without the head's pins is that)
+static bool tram_model(ned_tram *t, double tool_ext)
+{
+    double pv, az, sg;
+
+    tram_read_ini();
+    if (tram.bad || !tram.configured) { return false; }
+    if (GET_EXTERNAL_KINEMATICS_IDENTITY()) { return false; }
+    if (!kins_load()) {
+        tram_fail("[TRAM] is given but the kinematics cannot be loaded here to read the head");
+        return false;
+    }
+    if (kinematicsUserParamValue(kins.ctx, "pivot-length", &pv) != 0
+        || kinematicsUserParamValue(kins.ctx, "azimuth-offset", &az) != 0
+        || kinematicsUserParamValue(kins.ctx, "tilt-sign", &sg) != 0) {
+        tram_fail("[TRAM] is given but the kinematics %s has no pivot-length, azimuth-offset and tilt-sign",
+                  kinematicsUserGetModuleName(kins.ctx));
+        return false;
+    }
+    t->pivot = pv;
+    t->tool = tool_ext;
+    t->az = az;
+    t->sgn = sg;
+    t->tx = tram.tx;
+    t->ty = tram.ty;
+    t->da = tram.da;
+    t->phi = tram.phi;
+    return true;
+}
+
+// the head under the tool offset canon has in force
+static bool tram_on(ned_tram *t)
+{
+    return tram_model(t, TO_EXT_LEN(canon.toolOffset.tran.z));
+}
+
+static ned_tram_pt tram_pt(const EmcPose &p)
+{
+    ned_tram_pt q = {p.tran.x, p.tran.y, p.tran.z, p.a, p.c};
+    return q;
+}
+
+static void tram_set_pt(EmcPose *p, const ned_tram_pt &q)
+{
+    p->tran.x = q.x; p->tran.y = q.y; p->tran.z = q.z; p->a = q.a; p->c = q.c;
+}
+
+// canon stands at a point: its cmd pose (external units) and its dro A/C
+static void tram_stand_at(const EmcPose &cmd, double a_dro, double c_dro)
+{
+    tram.cmd = cmd;
+    tram.cmd_valid = true;
+    tram.seed.a_cmd = cmd.a;
+    tram.seed.c_cmd = cmd.c;
+    tram.seed.a_dro = a_dro;
+    tram.seed.c_dro = c_dro;
+}
+
+// tram of one cmd pose (external units), for status: seeded by *live, which
+// gets this answer.  A cmd A/C within 1e-9 of the point canon stands at
+// takes that point's dro A/C, so at rest the dro A and C are the ones the
+// program named (and a vertical tool keeps the C it named)
+static void tram_dro_of_cmd(const ned_tram *t, const EmcPose &cmd, ned_tram_seed *live, EmcPose *dro)
+{
+    ned_tram_seed seed = *live;
+    ned_tram_pt d;
+
+    if (tram.cmd_valid && fabs(cmd.a - tram.cmd.a) < 1e-9 && fabs(cmd.c - tram.cmd.c) < 1e-9) {
+        seed = tram.seed;
+    }
+    const ned_tram_pt c = tram_pt(cmd);
+    *dro = cmd;
+    if (ned_tram_fwd(t, &c, &seed, &d) != 0) { return; }
+    tram_set_pt(dro, d);
+    live->a_cmd = cmd.a;
+    live->c_cmd = cmd.c;
+    live->a_dro = d.a;
+    live->c_dro = d.c;
+}
+
+// tram^-1 of one dro pose (external units) from a seed pair; B U V W pass.
+// *next is the pair at the new point
+static int tram_cmd_of_dro(const ned_tram *t, const EmcPose &dro, const ned_tram_seed &seed,
+                           EmcPose *cmd, ned_tram_seed *next)
+{
+    const ned_tram_pt d = tram_pt(dro);
+    ned_tram_pt c;
+    if (ned_tram_inv(t, &d, &seed, &c) != 0) { return -1; }
+    *cmd = dro;
+    tram_set_pt(cmd, c);
+    next->a_cmd = c.a; next->c_cmd = c.c; next->a_dro = dro.a; next->c_dro = dro.c;
+    return 0;
+}
+
+// task status, every cycle (taskintf.cc emcTrajUpdate): motion's poses are
+// cmd; the dro poses take their place, motion's are kept beside them
+void TRAM_STATUS(EMC_TRAJ_STAT *stat, double tool_ext)
+{
+    ned_tram t;
+
+    tram_read_ini();
+    stat->cmd_position = stat->position;
+    stat->cmd_actual_position = stat->actualPosition;
+    stat->cmd_probed_position = stat->probedPosition;
+    stat->tram[0] = tram.tx;
+    stat->tram[1] = tram.ty;
+    stat->tram[2] = tram.da;
+    stat->tram[3] = tram.phi;
+    stat->tram[4] = tram.path_tol;
+    stat->tram_active = tram_model(&t, tool_ext);
+    if (!stat->tram_active) { return; }
+    tram_dro_of_cmd(&t, stat->cmd_position, &tram.live_pos, &stat->position);
+    tram_dro_of_cmd(&t, stat->cmd_actual_position, &tram.live_act, &stat->actualPosition);
+    ned_tram_seed probe_seed = tram.live_pos;
+    tram_dro_of_cmd(&t, stat->cmd_probed_position, &probe_seed, &stat->probedPosition);
+}
+
+// canon takes the machine's position: the dro pose (external units) from
+// status, motion's cmd pose beside it
+static void tram_sync(EmcPose cmd, const EmcPose &dro)
+{
+    ned_tram t;
+    if (!tram_on(&t)) {
+        tram.cmd_valid = false;
+        return;
+    }
+    if (GET_EXTERNAL_OFFSET_APPLIED()) {
+        EmcPose eo = GET_EXTERNAL_OFFSETS();
+        cmd.tran.x -= eo.tran.x; cmd.tran.y -= eo.tran.y; cmd.tran.z -= eo.tran.z;
+        cmd.a -= eo.a; cmd.b -= eo.b; cmd.c -= eo.c; cmd.u -= eo.u; cmd.v -= eo.v; cmd.w -= eo.w;
+    }
+    tram_stand_at(cmd, dro.a, dro.c);
+    tram.term_cond_due = true;
+}
+
+// the interpreter's kins context carries the same tram (kinematicsUserSetTram):
+// TRAM_X TRAM_Y TRAM_DA TRAM_PHI, 1 while the layer is in force, else 0
+int GET_EXTERNAL_TRAM(double t4[4])
+{
+    ned_tram t;
+    if (!tram_on(&t)) { return 0; }
+    t4[0] = tram.tx;
+    t4[1] = tram.ty;
+    t4[2] = tram.da;
+    t4[3] = tram.phi;
+    return 1;
+}
+
 // whether two machine points are the same, to a hair either way
 static bool kins_same(const EmcPose *a, const EmcPose *b)
 {
@@ -1058,15 +1307,14 @@ static void kins_travel_limits(void)
     }
 }
 
+enum KinsCapFor { KINS_CAP_MOVE, KINS_CAP_LAYER_PIECE };
+
 // what the joints allow along a segment, in the machine's units per second
 // of the path parameter canon plans it with, false where nothing binds,
 // and where along it a joint would leave its travel
-// nearvert: set while canon sends the pieces of a line it cut near the pole
-static bool nv_piece = false;
-
 static bool kins_cap(KinematicsUserContext *ctx, const EmcPose *start, const EmcPose *end,
                      double length, int samples, motion_planning::SegmentPoseFn pose_at, void *arg,
-                     double *vel, double *acc, KinsTravel *travel)
+                     double *vel, double *acc, KinsTravel *travel, KinsCapFor what = KINS_CAP_MOVE)
 {
     motion_planning::SegmentCap cap;
 
@@ -1085,9 +1333,10 @@ static bool kins_cap(KinematicsUserContext *ctx, const EmcPose *start, const Emc
     // a pole: some joint would have to move at any speed at all for the
     // path to advance, and the move crawls rather than being dropped,
     // since a dropped segment would send the next one along another path.
-    // Not said for the pieces canon cut a line into near the pole
-    // (nearvert): they crawl by design and the whole line is slow, not stuck
-    if (cap.vel_joint >= 0 && cap.vel < 1e-3 && !nv_piece) {
+    // Not said for the tram layer's pieces: their length is the cmd one (a
+    // tilt at a fixed tip moves the cmd point by the lean alone, a fraction
+    // of a mm), so a small number there is no crawl
+    if (cap.vel_joint >= 0 && cap.vel < 1e-3 && what != KINS_CAP_LAYER_PIECE) {
         CANON_ERROR("joint %d cannot follow the move to X%.3f Y%.3f Z%.3f A%.3f B%.3f C%.3f near %.0f%% of its length: the kinematics is singular there and the move crawls",
                     cap.vel_joint, end->tran.x, end->tran.y, end->tran.z, end->a, end->b, end->c, 100.0 * cap.vel_at);
     }
@@ -1203,6 +1452,20 @@ static void kins_arc_pose(double f, EmcPose *pose, void *arg)
     pose->tran.z = TO_EXT_LEN(p.z);
 }
 
+// the circle of an arc in canon units, or its chord where it has no turn;
+// false where the circle cannot be laid out
+static bool kins_arc_circle(KinsArc *arc, const PM_CARTESIAN &start, const PM_CARTESIAN &end,
+                            const PM_CARTESIAN &center, const PM_CARTESIAN &normal, int rotation)
+{
+    arc->line = rotation == 0;
+    if (arc->line) { return true; }
+    PmCartesian s = { start.x, start.y, start.z };
+    PmCartesian e = { end.x, end.y, end.z };
+    PmCartesian c = { center.x, center.y, center.z };
+    PmCartesian n = { normal.x, normal.y, normal.z };
+    return pmCircleInit(&arc->circle, &s, &e, &c, &n, rotation > 0 ? rotation - 1 : rotation) == 0;
+}
+
 // the cap on an arc from canon.endPoint, in the machine's units per
 // second of the XYZ length ARC_FEED plans it with
 static bool kins_arc_cap(const PM_CARTESIAN &center, const PM_CARTESIAN &normal,
@@ -1218,15 +1481,9 @@ static bool kins_arc_cap(const PM_CARTESIAN &center, const PM_CARTESIAN &normal,
     if (!ctx || length <= 0.0) { return false; }
     arc.start = to_ext_pose(canon.endPoint);
     arc.end = to_ext_pose(endpt);
-    arc.line = rotation == 0;
-    if (!arc.line) {
-        PmCartesian s = { canon.endPoint.x, canon.endPoint.y, canon.endPoint.z };
-        PmCartesian e = { end_xyz.x, end_xyz.y, end_xyz.z };
-        PmCartesian c = { center.x, center.y, center.z };
-        PmCartesian n = { normal.x, normal.y, normal.z };
-        if (pmCircleInit(&arc.circle, &s, &e, &c, &n, rotation > 0 ? rotation - 1 : rotation) != 0) {
-            return false;
-        }
+    if (!kins_arc_circle(&arc, PM_CARTESIAN(canon.endPoint.x, canon.endPoint.y, canon.endPoint.z),
+                         end_xyz, center, normal, rotation)) {
+        return false;
     }
     capped = kins_cap(ctx, &arc.start, &arc.end, TO_EXT_LEN(length),
                       kins_samples(&arc.start, &arc.end, fabs(full_angle) * 180.0 / M_PI),
@@ -1253,7 +1510,10 @@ int CANON_MOVE_REFUSED(char *message, int max)
 
     if (!refusal.pending) { return 0; }
     if (refusal.line > 0) { snprintf(move, sizeof(move), "the move on line %d", refusal.line); }
-    if (t.at > 1.0 - 1e-9) {
+    if (t.joint == KINS_TRAVEL_LAYER) {
+        snprintf(message, max, "%s is refused: %s%s", move,
+                 tram.why[0] ? tram.why : "the tram layer cannot map it", tram.bad ? TRAM_BAD_TAIL : "");
+    } else if (t.at > 1.0 - 1e-9) {
         snprintf(message, max, "%s would end with joint %d past its limit, at %.4f against %s %.4f",
                  move, t.joint, t.pos, limit, t.limit);
     } else {
@@ -1272,7 +1532,7 @@ int CANON_MOVE_REFUSED(char *message, int max)
  */
 static AccelData getStraightAcceleration(double x, double y, double z,
                                double a, double b, double c,
-                               double u, double v, double w)
+                               double u, double v, double w, bool joint_cap = true)
 {
     StraightSpan span = getStraightSpan(x, y, z, a, b, c, u, v, w);
     AccelData out;
@@ -1298,7 +1558,7 @@ static AccelData getStraightAcceleration(double x, double y, double z,
     // and what the joints allow, through the kinematics
     {
         double kvel, kacc;
-        if (out.acc > 0.0 && kins_straight_cap(x, y, z, a, b, c, u, v, w, &kvel, &kacc)
+        if (joint_cap && out.acc > 0.0 && kins_straight_cap(x, y, z, a, b, c, u, v, w, &kvel, &kacc)
             && fromExtVel(kacc) < out.acc) {
             out.acc = fromExtVel(kacc);
         }
@@ -1324,7 +1584,7 @@ static AccelData getStraightAcceleration(const CANON_POSITION& pos)
 
 static VelData getStraightVelocity(double x, double y, double z,
 			   double a, double b, double c,
-                           double u, double v, double w)
+                           double u, double v, double w, bool joint_cap = true)
 {
     StraightSpan span = getStraightSpan(x, y, z, a, b, c, u, v, w);
     VelData out;
@@ -1350,7 +1610,7 @@ static VelData getStraightVelocity(double x, double y, double z,
     // and what the joints allow, through the kinematics
     {
         double kvel, kacc;
-        if (out.vel > 0.0 && kins_straight_cap(x, y, z, a, b, c, u, v, w, &kvel, &kacc)
+        if (joint_cap && out.vel > 0.0 && kins_straight_cap(x, y, z, a, b, c, u, v, w, &kvel, &kacc)
             && fromExtVel(kvel) < out.vel) {
             out.vel = fromExtVel(kvel);
         }
@@ -1376,270 +1636,465 @@ static VelData getStraightVelocity(const CANON_POSITION& pos)
 
 
 //----------------------------------------------------------------------
-// nearvert-2026-12-03: a line that passes near a singular pose of the
-// kinematics (kins_ops singular: on ned, the leaning C axis of the trammed
-// head, where C' is undefined) is cut so the joint limits can be read
-// along it, the way ned's post writes a tilt from vertical (G0 A0.5, A3,
-// then the target; ned-core.cps NED_A_STEPS).  Nothing is cut on a module
-// without the op, untrammed, or with a fade: the gate below reads HUGE_VAL.
-//   gate   the rigorous minimum of the singular distance along the line:
-//          it is 1-Lipschitz in the tool direction, which moves at most
-//          |dA|+|dB|+|dC| per unit of the line, so between two points
-//          min >= (sd0 + sd1 - path)/2; start from the cap's samples and
-//          bisect every interval that could still be under the limit
-//   steps  a line passing within NV_D_STEP: cut where A crosses -3, -0.5,
-//          0, 0.5, 3 inside it
-//   near   a piece passing within NV_GATE at s*: cuts at s* +- d, 2d, 4d..
-//          (d floored at NV_FLOOR); within NV_SNAP, with both sides at least
-//          NV_SNAP_LONG x d long: one cut at s*, moved onto the singular
-//          pose itself, with an exact stop there (the joint flips through
-//          it and the undefined one is held)
-// Each piece is then its own line with its own joint cap.
+// The tram layer's sending side.  A move is planned on the dro (what the
+// program names): its length, the axis limits, the feed; that gives the
+// move its time.  It is then mapped to cmd points with tram^-1, cut into
+// pieces where it turns A or C so the real tool between piece ends never
+// strays more than TRAM_PATH_TOL from the dro path (tool direction, and
+// its tip equivalent L x TRAM_PATH_TOL), each piece given its share of the
+// move's time (G93 and F in deg/min hold), and each piece then capped by
+// the joints on its cmd points, whose A and C ARE the joints: the planner
+// sees every C turn and slows for it.  Every piece is read before any is
+// sent: a joint leaving its travel refuses the whole move and nothing of
+// it is queued.
 //----------------------------------------------------------------------
-static const double NV_D_STEP = 0.5, NV_GATE = 0.2, NV_SNAP = 1e-5;   // GATE >= the lean: every pass of vertical is graded (a K-sample cap alone missed d 0.0556, sim s9)
-static const double NV_SNAP_LONG = 1e4, NV_FLOOR = 1e-7;
-static const double NV_STEPS[] = {-3.0, -0.5, 0.0, 0.5, 3.0};
-
-struct NvCut {
-    double f;           // where along the line
-    bool snap;          // the point is the singular pose; stop there
-    EmcPose pose;       // that pose (snap only), external units
+struct TramPiece {
+    double f;                   // where along the dro move it ends
+    EmcPose cmd, dro;           // its end (external units)
 };
 
-struct NvIvl { double f0, f1, s0, s1; };
+// the kinds of move the layer sends as lines
+enum TramKind { TRAM_FEED, TRAM_TRAVERSE, TRAM_TOOLCHANGE, TRAM_ARC };
 
-static double nv_sd(KinematicsUserContext *ctx, const KinsLine *l, double f)
+enum TramGate {
+    TRAM_NONE,                  // no layer: the caller sends the move as it is
+    TRAM_ON,
+    TRAM_REFUSED                // the layer is unusable: the move is dropped
+};
+
+// a move the layer cannot send is refused: it and every move after it are
+// dropped until task takes the refusal.  fmt gives the reason; without one
+// the reason standing in tram.why (tram_fail) is the one reported
+static void tram_refuse(int line_no, const char *fmt = NULL, ...) __attribute__((format(printf, 2, 3)));
+static void tram_refuse(int line_no, const char *fmt, ...)
 {
-    EmcPose p;
-    kins_line_pose(f, &p, (void *)l);
-    return kinematicsUserSingular(ctx, &p, NULL);
-}
-
-// the minimum singular distance on [f0, f1] of the line, where it is under
-// limit; HUGE_VAL (or the true minimum >= limit) where nothing is under it.
-// Returns the smallest EVALUATED distance; floor_out gets the budget's bound.
-// The tool direction of a pose (A the tilt from vertical, C the spin about
-// it, B a further turn) moves over a stretch of the line by at most
-// |dA| + |dB| + |dC| sin(max |A|): a C turn near vertical barely moves the
-// tool (s11: the generic |dA|+|dB|+|dC| bound made a C turn at A0 bisect to
-// the evaluation cap, ~20 s in canon with the task blocked, and the MDI line
-// seemed to do nothing).  Budget: NV_EVALS; out of it, the smallest lower
-// bound left stands for the minimum (more cuts, never fewer).
-static const int NV_EVALS = 20000;
-
-static double nv_min(KinematicsUserContext *ctx, const KinsLine *l, double f0, double f1,
-                     double limit, int samples, double *fbest, double *floor_out = NULL)
-{
-    // only the letters the singular distance depends on move it (Fable on b8: a B turn with the head
-    // vertical counted |dB| and bisected to the budget)
-    const unsigned m = kinematicsUserSingularAxes(ctx);
-    const double dA = (m & (1u << 3)) ? fabs(l->end.a - l->start.a) : 0.0;
-    const double dB = (m & (1u << 4)) ? fabs(l->end.b - l->start.b) : 0.0;
-    const double dC = (m & (1u << 5)) ? fabs(l->end.c - l->start.c) : 0.0;
-    auto path_of = [&](double fa, double fb) {
-        const double aa = fabs(l->start.a + fa * (l->end.a - l->start.a));
-        const double ab = fabs(l->start.a + fb * (l->end.a - l->start.a));
-        const double tilt = fmin(90.0, fmax(aa, ab));
-        return (dA + dB + dC * sin(tilt * M_PI / 180.0)) * (fb - fa);
-    };
-    std::vector<NvIvl> st;
-    double best = HUGE_VAL, prev, floor_lb = HUGE_VAL;
-    int k, K = samples < 2 ? 2 : samples, evals = 0;
-
-    *fbest = f0;
-    prev = nv_sd(ctx, l, f0);
-    if (!std::isfinite(prev)) { return HUGE_VAL; }
-    best = prev;
-    for (k = 1; k < K; k++) {
-        double f = f0 + (f1 - f0) * k / (K - 1), v = nv_sd(ctx, l, f);
-        if (v < best) { best = v; *fbest = f; }
-        st.push_back({f0 + (f1 - f0) * (k - 1) / (K - 1), f, prev, v});
-        prev = v;
-    }
-    while (!st.empty()) {
-        NvIvl iv = st.back();
-        st.pop_back();
-        double path = path_of(iv.f0, iv.f1), lb = 0.5 * (iv.s0 + iv.s1 - path);
-        if (lb >= fmin(limit, best) * (1.0 - 1e-12)) { continue; }
-        if (path < 1e-14 || (best < limit && path < 1e-3 * best)) { continue; }
-        if (evals >= NV_EVALS) { floor_lb = fmin(floor_lb, fmax(0.0, lb)); continue; }
-        double fm = 0.5 * (iv.f0 + iv.f1), sm = nv_sd(ctx, l, fm);
-        evals++;
-        if (sm < best) { best = sm; *fbest = fm; }
-        st.push_back({iv.f0, fm, iv.s0, sm});
-        st.push_back({fm, iv.f1, sm, iv.s1});
-    }
-    // the EVALUATED minimum; where the budget ran out, the smallest bound left goes to floor_out (the
-    // caller decides with both: a gate may use the bound, a snap only ever an evaluated point)
-    if (floor_out) { *floor_out = floor_lb; }
-    return best;
-}
-
-// the cuts of the line from canon.endPoint to the given end (canon units),
-// sorted, none at either end; empty where the line is left alone
-static std::vector<NvCut> nv_cuts(double x, double y, double z, double a, double b, double c,
-                                  double u, double v, double w)
-{
-    std::vector<NvCut> cuts;
-    KinematicsUserContext *ctx;
-    KinsLine line;
-    double fs;
-
-    if (kins.in_arc) { return cuts; }
-    line.start = to_ext_pose(canon.endPoint);
-    line.end = to_ext_pose(x, y, z, a, b, c, u, v, w);
-    ctx = kins_here();
-    if (!ctx) { return cuts; }
-    // the turn of the letters the singular distance depends on (ned: A, C; a B turn is the table)
-    const unsigned m = kinematicsUserSingularAxes(ctx);
-    const double dang = sqrt(((m & (1u << 3)) ? pow(line.end.a - line.start.a, 2) : 0.0)
-                             + ((m & (1u << 4)) ? pow(line.end.b - line.start.b, 2) : 0.0)
-                             + ((m & (1u << 5)) ? pow(line.end.c - line.start.c, 2) : 0.0));
-    if (dang < 1e-9) { return cuts; }           // the singular distance cannot change along it
-    const int K = kins_samples(&line.start, &line.end, 0.0);
-    double fl0 = HUGE_VAL;
-    const double d0 = nv_min(ctx, &line, 0.0, 1.0, NV_D_STEP, K, &fs, &fl0);
-    if (!(fmin(d0, fl0) < NV_D_STEP)) { return cuts; }
-
-    // the post's steps
-    std::vector<double> f{0.0};
-    const double a0 = line.start.a, a1 = line.end.a;
-    if (a1 != a0) {
-        for (int i = 0; i < 5; i++) {
-            const double s = NV_STEPS[a1 > a0 ? i : 4 - i];
-            if ((s - a0) * (s - a1) < 0.0) {
-                const double t = (s - a0) / (a1 - a0);
-                if (t > f.back() + 1e-12 && t < 1.0 - 1e-12) { f.push_back(t); }
-            }
+    if (!refusal.pending) {
+        const KinsTravel t = { KINS_TRAVEL_LAYER, 0, 0.0, 0.0, 0.0 };
+        if (fmt) {
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf(tram.why, sizeof(tram.why), fmt, ap);
+            va_end(ap);
         }
+        refusal.pending = true;
+        refusal.line = -1;
+        refusal.travel = t;
     }
-    f.push_back(1.0);
-
-    for (size_t i = 0; i + 1 < f.size(); i++) {
-        const double fa = f[i], fb = f[i + 1];
-        if (i > 0) { cuts.push_back({fa, false, EmcPose()}); }
-        double at, fl = HUGE_VAL, d = nv_min(ctx, &line, fa, fb, NV_GATE, K, &at, &fl);
-        if (!(fmin(d, fl) < NV_GATE)) { continue; }
-        const double before = (at - fa) * dang, after = (fb - at) * dang;
-        // a snap only on an EVALUATED near pass, strictly inside the piece, both sides long against d
-        // (Fable on b8: the budget's bound 0 made a snap at the START of a B line with the head vertical)
-        if (d < NV_SNAP && before > 0.0 && after > 0.0
-            && before >= NV_SNAP_LONG * d && after >= NV_SNAP_LONG * d) {
-            NvCut cut{at, true, EmcPose()};
-            EmcPose here;
-            kins_line_pose(at, &here, &line);
-            kinematicsUserSingular(ctx, &here, &cut.pose);
-            cuts.push_back(cut);
-            continue;
-        }
-        std::vector<double> g;
-        // s* itself is a cut too: every piece then has the joint rate's peak at an end, where it is
-        // sampled, and the travel check never meets the whole turn inside one piece
-        if (at > fa + 1e-12 && at < fb - 1e-12) { g.push_back(at); }
-        for (double wd = fmax(d, NV_FLOOR); wd < (fb - fa) * dang && g.size() < 120; wd *= 2.0) {
-            const double df = wd / dang;
-            if (at - df > fa + 1e-12) { g.push_back(at - df); }
-            if (at + df < fb - 1e-12) { g.push_back(at + df); }
-        }
-        std::sort(g.begin(), g.end());
-        for (double t : g) { cuts.push_back({t, false, EmcPose()}); }
-    }
-    std::sort(cuts.begin(), cuts.end(), [](const NvCut &p, const NvCut &q) { return p.f < q.f; });
-    return cuts;
+    (void)kins_dropped(line_no);
 }
 
-// a cut's point in canon units: the line interpolated, or the singular pose
-static void nv_point(const NvCut &cut, const CANON_POSITION &s, const double *e, double *o)
+// the layer for a move about to be sent on line line_no
+static TramGate tram_gate(ned_tram *t, int line_no)
 {
-    const double st[9] = {s.x, s.y, s.z, s.a, s.b, s.c, s.u, s.v, s.w};
-    for (int n = 0; n < 9; n++) { o[n] = st[n] + cut.f * (e[n] - st[n]); }
-    if (cut.snap) {
-        o[3] = FROM_EXT_AX(AXIS_A, cut.pose.a);
-        o[5] = FROM_EXT_AX(AXIS_C, cut.pose.c);
-    }
+    if (tram_on(t)) { return TRAM_ON; }
+    if (!tram.bad) { return TRAM_NONE; }
+    tram_refuse(line_no);
+    return TRAM_REFUSED;
 }
 
-// the term condition in force, sent again (after an exact stop at a snap)
-static void nv_term_cond(bool stop)
+// a dro move that turns A or C ends at rest, because the planner cannot hold
+// a blend tolerance on a cmd piece: it measures the piece along cmd X Y Z and
+// takes the corner's angle from there.  rest: the stop, sent before the
+// move's last piece; else the programmed blend, due before the next move.
+// false: the programmed mode is not a blend (it stops by itself), nothing sent
+static bool tram_term_cond(bool rest)
 {
+    if (canon.motionMode != CANON_CONTINUOUS) { return false; }
     auto m = std::make_unique<EMC_TRAJ_SET_TERM_COND>();
-    m->planner_type = -1;
-    m->scurve_peak_scale = -1;
-    if (stop) {
-        m->cond = EMC_TRAJ_TERM_COND_STOP;
-    } else {
-        switch (canon.motionMode) {
-        case CANON_CONTINUOUS:
-            m->cond = EMC_TRAJ_TERM_COND_BLEND;
-            m->tolerance = TO_EXT_LEN(canon.motionTolerance);
-            break;
-        case CANON_EXACT_PATH:
-            m->cond = EMC_TRAJ_TERM_COND_EXACT;
-            break;
-        case CANON_EXACT_STOP:
-        default:
-            m->cond = EMC_TRAJ_TERM_COND_STOP;
-            break;
-        }
-    }
+    m->cond = rest ? EMC_TRAJ_TERM_COND_STOP : EMC_TRAJ_TERM_COND_BLEND;
+    m->tolerance = rest ? 0.0 : TO_EXT_LEN(canon.motionTolerance);
     interp_list.append(std::move(m));
+    return true;
 }
 
-// whether any piece of a cut line from canon.endPoint, the joints there being
-// seed, is refused (a joint leaves its travel): every piece's cap is read,
-// nothing is sent.  jend gets the joints at the line's end, trav what refused
-// it.  canon.endPoint, kins.joints, the cap memo and the refusal state are all
-// left as they were.
-static bool nv_check(const std::vector<NvCut> &cuts, const double *e, const double *seed,
-                     double *jend, KinsTravel *trav)
+// where canon stands, cmd: known since the last sync or move, else taken
+// now from the dro end point under head t, seeded by the joints motion
+// stands in.  Every move through the layer starts here, so here the
+// programmed term condition is put back after a move that ended at rest.
+// An abort can empty the message list with that message in it; the sync
+// that follows every abort makes it due again (tram_sync)
+static void tram_start(const ned_tram *t)
 {
-    const CANON_POSITION s = canon.endPoint;
-    double keep[EMCMOT_MAX_JOINTS];
-    const auto refusal0 = refusal;
-    const auto memo0 = kins.memo;
-    bool refused = false;
-
-    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { keep[j] = kins.joints[j]; kins.joints[j] = seed[j]; }
-    refusal.pending = false;
-    kins.memo.valid = false;
-    for (size_t i = 0; i <= cuts.size() && !refused; i++) {
-        double o[9];
-        if (i < cuts.size()) { nv_point(cuts[i], s, e, o); }
-        else { for (int n = 0; n < 9; n++) { o[n] = e[n]; } }
-        (void)getStraightVelocity(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
-        refused = refusal.pending;
-        // and where the pieces end: the joints canon followed there, against the travel, in case the
-        // sampled check stood back inside a piece (it does where a joint moves further than its rates
-        // at two samples explain)
-        for (int j = 0; j < kins.limits.joints && !refused; j++) {
-            const double q = kins.joints[j];
-            // a joint that starts past its travel is not followed (the line may bring it back)
-            if (seed[j] > kins.limits.max[j] + 1e-6 || seed[j] < kins.limits.min[j] - 1e-6) { continue; }
-            const int side = q > kins.limits.max[j] + 1e-6 ? 1 : q < kins.limits.min[j] - 1e-6 ? -1 : 0;
-            if (side) {
-                refused = true;
-                refusal.pending = true;
-                refusal.line = -1;
-                refusal.travel.joint = j;
-                refusal.travel.side = side;
-                refusal.travel.limit = side > 0 ? kins.limits.max[j] : kins.limits.min[j];
-                refusal.travel.pos = q;
-                refusal.travel.at = 1.0;
-            }
-        }
-        canonUpdateEndPoint(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+    if (tram.term_cond_due) {
+        tram.term_cond_due = false;
+        tram_term_cond(false);
     }
-    if (jend) { for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { jend[j] = kins.joints[j]; } }
-    if (trav) { *trav = refusal.travel; }
-    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { kins.joints[j] = keep[j]; }
-    refusal = refusal0;
-    kins.memo = memo0;
-    kins.memo.valid = false;
-    canonUpdateEndPoint(s);
-    return refused;
+    if (tram.cmd_valid) { return; }
+    const EmcPose here = to_ext_pose(canon.endPoint);
+    ned_tram_seed seed;
+    seed.a_cmd = emcStatus->motion.traj.cmd_position.a;
+    seed.c_cmd = emcStatus->motion.traj.cmd_position.c;
+    seed.a_dro = seed.c_dro = NAN;
+    if (tram_cmd_of_dro(t, here, seed, &tram.cmd, &tram.seed) == 0) { tram.cmd_valid = true; }
 }
 
-#include <vector>
+static double tram_angle(const PmCartesian &u, const PmCartesian &v)
+{
+    const double cx = u.y * v.z - u.z * v.y, cy = u.z * v.x - u.x * v.z, cz = u.x * v.y - u.y * v.x;
+    return atan2(sqrt(cx * cx + cy * cy + cz * cz), u.x * v.x + u.y * v.y + u.z * v.z) / TO_RAD;
+}
+
+// how far the cmd line from c0 to c1 strays from the dro path between f0
+// and f1: the worst of 7 inner points, direction (deg) and tip (mm)
+static void tram_stray(const ned_tram *t, motion_planning::SegmentPoseFn pose_at, void *arg,
+                       double f0, double f1, const EmcPose &c0, const EmcPose &c1,
+                       double *dir_deg, double *tip_mm)
+{
+    *dir_deg = *tip_mm = 0.0;
+    for (int k = 1; k < 8; k++) {
+        const double u = k / 8.0;
+        ned_tram_pt q = tram_pt(c0);
+        EmcPose want;
+        q.x += u * (c1.tran.x - c0.tran.x);
+        q.y += u * (c1.tran.y - c0.tran.y);
+        q.z += u * (c1.tran.z - c0.tran.z);
+        q.a += u * (c1.a - c0.a);
+        q.c += u * (c1.c - c0.c);
+        pose_at(f0 + u * (f1 - f0), &want, arg);
+        PmCartesian rd, rt, wd;
+        ned_tram_real_tool(t, &q, &rd, &rt);
+        ned_tram_head_dir(t, want.a, want.c, &wd);
+        *dir_deg = fmax(*dir_deg, tram_angle(rd, wd));
+        *tip_mm = fmax(*tip_mm, sqrt(pow(rt.x - want.tran.x, 2) + pow(rt.y - want.tran.y, 2)
+                                     + pow(rt.z - want.tran.z, 2)));
+    }
+}
+
+// a cut is halved at most TRAM_DEPTH times, and a move that would need more
+// than TRAM_MAX_PIECES is refused (it cannot be laid within the tolerance)
+static const int TRAM_DEPTH = 30;
+static const size_t TRAM_MAX_PIECES = 20000;
+
+// the pieces of [f0, f1], left to right, each seeded by the one before
+static bool tram_cut(const ned_tram *t, motion_planning::SegmentPoseFn pose_at, void *arg,
+                     double f0, double f1, const EmcPose &c0, ned_tram_seed *seed,
+                     double tol_dir, double tol_tip, int depth, std::vector<TramPiece> &out)
+{
+    TramPiece pc;
+    ned_tram_seed next;
+    if (out.size() >= TRAM_MAX_PIECES) { return false; }
+    pose_at(f1, &pc.dro, arg);
+    if (tram_cmd_of_dro(t, pc.dro, *seed, &pc.cmd, &next) != 0) { return false; }
+    double sd, st;
+    tram_stray(t, pose_at, arg, f0, f1, c0, pc.cmd, &sd, &st);
+    if (sd <= tol_dir && st <= tol_tip) {
+        pc.f = f1;
+        out.push_back(pc);
+        *seed = next;
+        return true;
+    }
+    if (depth >= TRAM_DEPTH) { return false; }
+    const double fm = 0.5 * (f0 + f1);
+    if (!tram_cut(t, pose_at, arg, f0, fm, c0, seed, tol_dir, tol_tip, depth + 1, out)) { return false; }
+    return tram_cut(t, pose_at, arg, fm, f1, out.back().cmd, seed, tol_dir, tol_tip, depth + 1, out);
+}
+
+// the one piece of a move that cannot be cut, or needs no cut (A and C do
+// not turn: the layer then shifts XYZ by the lean alone, exactly)
+static bool tram_one_piece(const ned_tram *t, const EmcPose &dro_end, TramPiece *pc)
+{
+    ned_tram_seed next;
+    pc->f = 1.0;
+    pc->dro = dro_end;
+    return tram_cmd_of_dro(t, pc->dro, tram.seed, &pc->cmd, &next) == 0;
+}
+
+// the pieces of a move from where canon stands (tram.cmd) along pose_at.
+// tram.cmd and tram.seed are left alone.
+static bool tram_pieces(const ned_tram *t, motion_planning::SegmentPoseFn pose_at, void *arg,
+                        bool turns, double tol_tip, std::vector<TramPiece> &out)
+{
+    ned_tram_seed seed = tram.seed;
+    out.clear();
+    if (!turns) {
+        TramPiece pc;
+        EmcPose end;
+        pose_at(1.0, &end, arg);
+        if (!tram_one_piece(t, end, &pc)) { return false; }
+        out.push_back(pc);
+        return true;
+    }
+    return tram_cut(t, pose_at, arg, 0.0, 1.0, tram.cmd, &seed, tram.path_tol, tol_tip, 0, out);
+}
+
+// the tip equivalent of TRAM_PATH_TOL at the tool's length
+static double tram_tip_tol(const ned_tram *t)
+{
+    return fmax(1.0, ned_tram_len(t)) * tram.path_tol * TO_RAD;
+}
+
+// a cmd line's length as motion measures it (tc.c pmLine9Target): X Y Z,
+// else U V W, else A B C, each below CART_FUZZ counting as none
+static double tram_motion_length(const EmcPose &a, const EmcPose &b)
+{
+    const double xyz = sqrt(pow(b.tran.x - a.tran.x, 2) + pow(b.tran.y - a.tran.y, 2) + pow(b.tran.z - a.tran.z, 2));
+    const double uvw = sqrt(pow(b.u - a.u, 2) + pow(b.v - a.v, 2) + pow(b.w - a.w, 2));
+    const double abc = sqrt(pow(b.a - a.a, 2) + pow(b.b - a.b, 2) + pow(b.c - a.c, 2));
+    if (xyz > CART_FUZZ) { return xyz; }
+    if (uvw > CART_FUZZ) { return uvw; }
+    return abc > CART_FUZZ ? abc : 0.0;
+}
+
+// what the dro move was planned at: canon units for the rates (vel the
+// feed asked, maxvel the axis limit), len_ext its length in external units
+struct TramPlan {
+    double len, len_ext;
+    bool angular;               // measured along rotary axes
+    double vel, maxvel, acc, jerk;
+};
+
+// one piece's message numbers, external units
+struct TramRate { double vel, maxvel, acc, jerk, vscale; };
+
+// the plan scaled to the piece's own cmd length and its share of the time,
+// then the joint cap.  false: a joint would leave its travel on the piece
+// (the refusal is raised)
+static bool tram_rates(KinematicsUserContext *ctx, const EmcPose &from, const TramPiece &pc, double f0,
+                       const TramPlan &plan, TramRate *r)
+{
+    const double share = pc.f - f0;
+    const double lm = tram_motion_length(from, pc.cmd);
+    const double whole = share > 0.0 ? lm / share : 0.0;    // the cmd length the whole move would have at this piece's rate
+    const double k = plan.len > 0.0 ? whole / plan.len : 0.0;
+
+    r->vel = plan.vel * k;
+    r->maxvel = plan.maxvel * k;
+    r->acc = plan.acc * k;
+    r->jerk = plan.jerk * k;
+    r->vscale = (plan.angular || plan.len_ext <= 0.0) ? 0.0 : whole / plan.len_ext;
+    if (ctx && lm > 0.0) {
+        KinsLine cl;
+        KinsTravel tr;
+        double cv, ca;
+        cl.start = from;
+        cl.end = pc.cmd;
+        if (kins_cap(ctx, &cl.start, &cl.end, lm, kins_samples(&cl.start, &cl.end, 0.0),
+                     kins_line_pose, &cl, &cv, &ca, &tr, KINS_CAP_LAYER_PIECE)) {
+            r->vel = fmin(r->vel, cv);
+            r->maxvel = fmin(r->maxvel, cv);
+            r->acc = fmin(r->acc, ca);
+        }
+        if (tr.joint >= 0) {
+            kins_refuse(&tr);
+            return false;
+        }
+    }
+    return true;
+}
+
+// the rates of every piece, before any is sent
+static bool tram_all_rates(const std::vector<TramPiece> &pcs, const TramPlan &plan, std::vector<TramRate> &rates)
+{
+    KinematicsUserContext *ctx = kins_here();
+    EmcPose from = tram.cmd;
+    double f0 = 0.0;
+
+    rates.resize(pcs.size());
+    for (size_t i = 0; i < pcs.size(); i++) {
+        if (!tram_rates(ctx, from, pcs[i], f0, plan, &rates[i])) { return false; }
+        from = pcs[i].cmd;
+        f0 = pcs[i].f;
+    }
+    return true;
+}
+
+// one piece to motion, as the line of its kind
+static void tram_send_piece(TramKind kind, int line_no, const StateTag &tag, const EmcPose &cmd, const TramRate &r)
+{
+    auto m = std::make_unique<EMC_TRAJ_LINEAR_MOVE>();
+    const bool rapid = kind == TRAM_TRAVERSE || kind == TRAM_TOOLCHANGE;
+    bool send = r.vel && r.acc;
+
+    m->end = cmd;
+    m->vel = r.vel;
+    m->ini_maxvel = r.maxvel;
+    m->acc = r.acc;
+    m->ini_maxjerk = r.jerk;
+    m->vlimit_scale = r.vscale;
+    m->feed_mode = rapid ? 0 : canon.feed_mode;
+    m->indexer_jnum = -1;
+    switch (kind) {
+    case TRAM_FEED:
+        m->type = EMC_MOTION_TYPE_FEED;
+        send = send || canon.spindle[canon.spindle_num].synched;
+        break;
+    case TRAM_ARC:
+        m->type = EMC_MOTION_TYPE_ARC;
+        break;
+    case TRAM_TRAVERSE:
+        m->type = canon.rotary_unlock_for_traverse != -1 ? EMC_MOTION_TYPE_INDEXROTARY
+                                                        : EMC_MOTION_TYPE_TRAVERSE;
+        m->indexer_jnum = canon.rotary_unlock_for_traverse;
+        break;
+    case TRAM_TOOLCHANGE:
+        m->type = EMC_MOTION_TYPE_TOOLCHANGE;
+        break;
+    }
+    const int old_feed_mode = rapid ? canon.feed_mode : 0;
+    if (old_feed_mode) { STOP_SPEED_FEED_SYNCH(); }
+    if (send) {
+        if (kind != TRAM_TOOLCHANGE) { interp_list.set_line_number(line_no); }
+        tag_and_send(std::move(m), tag);
+    }
+    if (old_feed_mode) { START_SPEED_FEED_SYNCH(canon.spindle_num, canon.linearFeedRate, 1); }
+}
+
+// the pieces of one dro move (never none) to motion; turns: the move turns A
+// or C, and ends at rest.  The planner gives the piece that stops its full
+// acceleration while the piece before it still blends into it (measured in
+// the sim: joint C at 1.5 times its limit), so that piece goes out at half
+static void tram_send_pieces(TramKind kind, int line_no, const StateTag &tag, const std::vector<TramPiece> &pcs,
+                             const std::vector<TramRate> &rates, bool turns)
+{
+    const size_t last = pcs.size() - 1;
+    for (size_t i = 0; i < last; i++) { tram_send_piece(kind, line_no, tag, pcs[i].cmd, rates[i]); }
+    TramRate r = rates[last];
+    if (turns && tram_term_cond(true)) {
+        tram.term_cond_due = true;
+        r.acc *= 0.5;
+    }
+    tram_send_piece(kind, line_no, tag, pcs[last].cmd, r);
+}
+
+// a straight move from canon.endPoint to e (canon units) through the layer:
+// false where there is no layer, and the caller sends it itself
+static bool tram_line(int line_no, const StateTag &tag, const double *e, TramKind kind)
+{
+    ned_tram t;
+    const TramGate gate = tram_gate(&t, line_no);
+    if (gate != TRAM_ON) { return gate == TRAM_REFUSED; }
+    tram_start(&t);
+
+    // the dro move's numbers, as send_feed_line / send_traverse_line plan
+    // them, less the joint cap: the joints are capped on the cmd pieces
+    const VelData vd = getStraightVelocity(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], false);
+    const AccelData ad = getStraightAcceleration(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], false);
+    const StraightSpan span = getStraightSpan(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    TramPlan plan;
+    plan.angular = axisKindsMeasuredAngular(kinds, span.measured);
+    plan.len = span.length;
+    plan.len_ext = plan.angular ? TO_EXT_ANG(span.length) : TO_EXT_LEN(span.length);
+    plan.maxvel = vd.vel;
+    plan.vel = vd.vel;
+    if (kind == TRAM_FEED) {
+        // the feed in force, as send_feed_line takes it
+        const bool by_angle = !canon.cartesian_move && canon.angular_move;
+        if (canon.cartesian_move || canon.angular_move) {
+            plan.vel = fmin(plan.vel, by_angle ? canon.angularFeedRate : canon.linearFeedRate);
+        }
+    }
+    plan.acc = ad.acc;
+    plan.jerk = getStraightJerk(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+
+    KinsLine dl;
+    dl.start = to_ext_pose(canon.endPoint);
+    dl.end = to_ext_pose(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    std::vector<TramPiece> pcs;
+    const bool turns = dl.start.a != dl.end.a || dl.start.c != dl.end.c;
+    if (!tram_pieces(&t, kins_line_pose, &dl, turns, tram_tip_tol(&t), pcs)) {
+        tram_refuse(line_no, "the tram layer cannot map the move to A%.6f C%.6f", dl.end.a, dl.end.c);
+        return true;
+    }
+    std::vector<TramRate> rates;
+    const bool fits = tram_all_rates(pcs, plan, rates);
+    if (kins_dropped(line_no) || !fits) { return true; }
+    tram_send_pieces(kind, line_no, tag, pcs, rates, turns);
+    canonUpdateEndPoint(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    tram_stand_at(pcs.back().cmd, pcs.back().dro.a, pcs.back().dro.c);
+    return true;
+}
+
+// a probe move through the layer, as ONE cmd line (a probe cannot be cut);
+// one that turns A or C so far that the line strays past TRAM_PATH_TOL is
+// refused.  The rates are canon's for the dro move.  false where there is
+// no layer, and the caller sends it itself
+static bool tram_probe(int line_no, const double *e, unsigned char probe_type,
+                       double vel, double maxvel, double acc, double jerk)
+{
+    ned_tram t;
+    const TramGate gate = tram_gate(&t, line_no);
+    if (gate != TRAM_ON) { return gate == TRAM_REFUSED; }
+    tram_start(&t);
+
+    KinsLine dl;
+    dl.start = to_ext_pose(canon.endPoint);
+    dl.end = to_ext_pose(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    TramPiece pc;
+    double sd = HUGE_VAL, st = HUGE_VAL;
+    const bool mapped = tram_one_piece(&t, dl.end, &pc);
+    if (mapped) { tram_stray(&t, kins_line_pose, &dl, 0.0, 1.0, tram.cmd, pc.cmd, &sd, &st); }
+    if (!mapped) {
+        tram_refuse(line_no, "the tram layer cannot map the probe move");
+        return true;
+    }
+    if (!(sd <= tram.path_tol) || !(st <= tram_tip_tol(&t))) {
+        tram_refuse(line_no, "the probe move turns A or C so far that one commanded line strays %.4g deg / %.4g mm from it (TRAM_PATH_TOL %.4g deg): probe without turning A or C",
+                    sd, st, tram.path_tol);
+        return true;
+    }
+    const StraightSpan span = getStraightSpan(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    TramPlan plan;
+    plan.angular = axisKindsMeasuredAngular(kinds, span.measured);
+    plan.len = span.length;
+    plan.len_ext = plan.angular ? TO_EXT_ANG(span.length) : TO_EXT_LEN(span.length);
+    plan.vel = vel;
+    plan.maxvel = maxvel;
+    plan.acc = acc;
+    plan.jerk = jerk;
+    TramRate r;
+    const bool fits = tram_rates(kins_here(), tram.cmd, pc, 0.0, plan, &r);
+    if (kins_dropped(line_no) || !fits) { return true; }
+    auto m = std::make_unique<EMC_TRAJ_PROBE>();
+    m->vel = r.vel;
+    m->ini_maxvel = r.maxvel;
+    m->acc = r.acc;
+    m->ini_maxjerk = r.jerk;
+    m->vlimit_scale = r.vscale;
+    m->type = EMC_MOTION_TYPE_PROBING;
+    m->probe_type = probe_type;
+    m->pos = pc.cmd;
+    if (r.vel && r.acc) {
+        interp_list.set_line_number(line_no);
+        interp_list.append(std::move(m));
+    }
+    canonUpdateEndPoint(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+    tram_stand_at(pc.cmd, pc.dro.a, pc.dro.c);
+    return true;
+}
+
+// the end of a joint move through the layer.  Motion is told the cmd point:
+// the kins forward of the joints where they are given (cmd A/C are the
+// joints), else the dro end through tram^-1; canon then stands at the dro
+// end.  TRAM_REFUSED: the move is dropped
+static TramGate tram_joint_end(int line_no, const double *joints, EmcPose *end)
+{
+    ned_tram t;
+    const TramGate gate = tram_gate(&t, line_no);
+    if (gate != TRAM_ON) { return gate; }
+    tram_start(&t);
+
+    TramPiece pc;
+    bool mapped;
+    if (joints) {
+        KinematicsUserContext *ctx = kins_here();
+        double j[EMCMOT_MAX_JOINTS];
+        for (int i = 0; i < EMCMOT_MAX_JOINTS; i++) { j[i] = joints[i]; }
+        pc.f = 1.0;
+        pc.dro = pc.cmd = *end;
+        mapped = ctx && kinematicsUserForward(ctx, j, &pc.cmd) == 0
+                 && std::isfinite(pc.cmd.a) && std::isfinite(pc.cmd.c);
+    } else {
+        mapped = tram_one_piece(&t, *end, &pc);
+    }
+    if (!mapped) {
+        tram_refuse(line_no, "the tram layer cannot map the joint move");
+        return TRAM_REFUSED;
+    }
+    *end = pc.cmd;
+    tram_stand_at(pc.cmd, pc.dro.a, pc.dro.c);
+    return TRAM_ON;
+}
+
 struct pt {
     double x, y, z, a, b, c, u, v, w;
     int line_no;
@@ -1657,7 +2112,6 @@ static void send_feed_line(int line_no, const StateTag &tag,
                            double u, double v, double w);
 static void send_traverse_line(int line_number, double x, double y, double z,
                                double a, double b, double c, double u, double v, double w);
-static bool nv_send(int line_no, const StateTag &tag, const double *e, bool traverse);
 
 static void flush_segments(void) {
     if(chained_points.empty()) return;
@@ -1675,26 +2129,25 @@ static void flush_segments(void) {
     printf("\n");
 #endif
 
-    // nearvert-2026-12-03: a line near the kinematics' singular pose goes as pieces
+    // The chain is taken off before the line is planned.  Planning can raise
+    // CANON_ERROR (kins_cap), and CANON_ERROR flushes: with the chain still
+    // there the line would be planned and sent again from inside itself,
+    // without end on the tram layer's path.  Nothing reads the chain between
+    // here and the send, so a line that raises no message is sent the same either way.
     const StateTag tag0 = pos.tag;      // pos dies with drop_segments()
-    {
-        const double e[9] = {x, y, z, a, b, c, u, v, w};
-        if (nv_send(line_no, tag0, e, false)) { drop_segments(); return; }
-    }
-    send_feed_line(line_no, tag0, x, y, z, a, b, c, u, v, w);
+    const double e[9] = {x, y, z, a, b, c, u, v, w};
     drop_segments();
+    if (tram_line(line_no, tag0, e, TRAM_FEED)) { return; }
+    send_feed_line(line_no, tag0, x, y, z, a, b, c, u, v, w);
 }
 
-// one feed line from canon.endPoint, as flush_segments always sent it
+// one feed line from canon.endPoint
 static void send_feed_line(int line_no, const StateTag &tag,
                            double x, double y, double z, double a, double b, double c,
                            double u, double v, double w)
 {
     VelData linedata = getStraightVelocity(x, y, z, a, b, c, u, v, w);
-    if (kins_dropped(line_no)) {
-        drop_segments();
-        return;
-    }
+    if (kins_dropped(line_no)) { return; }
     double jerk = getStraightJerk(x, y, z, a, b, c, u, v, w);
     double vel = linedata.vel;
 
@@ -1900,6 +2353,7 @@ static void joint_move(int line_number, const double *joints, int have_joints,
     rotate_and_offset_pos(x,y,z,a,b,c,u,v,w);
 
     msg->end = to_ext_pose(x, y, z, a, b, c, u, v, w);
+    if (tram_joint_end(line_number, have_joints ? joints : NULL, &msg->end) == TRAM_REFUSED) { return; }
     msg->have_joints = have_joints ? 1 : 0;
     for (int i = 0; i < EMCMOT_MAX_JOINTS; i++) {
         msg->joints[i] = (have_joints && joints) ? joints[i] : 0.0;
@@ -1909,9 +2363,9 @@ static void joint_move(int line_number, const double *joints, int have_joints,
     tag_and_send(std::move(msg), _tag);
 
     canonUpdateEndPoint(x, y, z, a, b, c, u, v, w);
-    // nearvert: the joints this move ends in are known; the next line's cap
-    // (and its travel check, read ahead of motion) starts from them, not
-    // from the joints before the move
+    // the joints this move ends in are known; the next line's cap (and its
+    // travel check, read ahead of motion) starts from them, not from the
+    // joints before the move
     if (have_joints && joints) {
         for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { kins.joints[j] = joints[j]; }
         kins.memo.valid = false;
@@ -1979,6 +2433,7 @@ void KINS_TYPE_TRAVERSE(int line_number, int ktype,
     from_prog(x,y,z,a,b,c,u,v,w);
     rotate_and_offset_pos(x,y,z,a,b,c,u,v,w);
     msg->end = to_ext_pose(x, y, z, a, b, c, u, v, w);
+    if (tram_joint_end(line_number, joints, &msg->end) == TRAM_REFUSED) { return; }
     msg->have_joints = 1;
     for (int i = 0; i < EMCMOT_MAX_JOINTS; i++) { msg->joints[i] = joints[i]; }
     msg->path_type = ktype;
@@ -2039,15 +2494,12 @@ void STRAIGHT_TRAVERSE(int line_number,
     from_prog(x,y,z,a,b,c,u,v,w);
     rotate_and_offset_pos(x,y,z,a,b,c,u,v,w);
 
-    // nearvert-2026-12-03: a line near the kinematics' singular pose goes as pieces
-    {
-        const double e[9] = {x, y, z, a, b, c, u, v, w};
-        if (nv_send(line_number, _tag, e, true)) { return; }
-    }
+    const double e[9] = {x, y, z, a, b, c, u, v, w};
+    if (tram_line(line_number, _tag, e, TRAM_TRAVERSE)) { return; }
     send_traverse_line(line_number, x, y, z, a, b, c, u, v, w);
 }
 
-// one traverse from canon.endPoint, as STRAIGHT_TRAVERSE always sent it
+// one traverse from canon.endPoint
 static void send_traverse_line(int line_number, double x, double y, double z,
                                double a, double b, double c, double u, double v, double w)
 {
@@ -2089,59 +2541,6 @@ static void send_traverse_line(int line_number, double x, double y, double z,
 	START_SPEED_FEED_SYNCH(canon.spindle_num, canon.linearFeedRate, 1);
 
     canonUpdateEndPoint(x, y, z, a, b, c, u, v, w);
-}
-
-// the pieces of a cut line, from canon.endPoint to e; a stop where a cut is a
-// snap; the last piece ends on e
-static void nv_emit(int line_no, const StateTag &tag, const std::vector<NvCut> &cuts,
-                    const double *e, bool traverse, bool stop_at_end)
-{
-    const CANON_POSITION s0 = canon.endPoint;
-    for (size_t i = 0; i <= cuts.size(); i++) {
-        double o[9];
-        const bool last = i == cuts.size();
-        const bool stop = last ? stop_at_end : cuts[i].snap;
-        if (last) { for (int n = 0; n < 9; n++) { o[n] = e[n]; } }
-        else { nv_point(cuts[i], s0, e, o); }
-        if (stop) { nv_term_cond(true); }
-        if (traverse) { send_traverse_line(line_no, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]); }
-        else { send_feed_line(line_no, tag, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]); }
-        if (stop) { nv_term_cond(false); }
-    }
-}
-
-// nearvert: send the line from canon.endPoint to e (canon units) as pieces, if
-// it passes near the kinematics' singular pose; false where it does not (the
-// caller sends it as always).  Every piece's cap is read before any is sent;
-// where one would take a joint out of its travel (ned: the ~180 deg C' turn
-// at the pole running past C's limit) the whole line is refused, as any line
-// is, and nothing of it is queued (USER 2026-12-03: the guard working
-// correctly; never run through the limit).
-static bool nv_send(int line_no, const StateTag &tag, const double *e, bool traverse)
-{
-    std::vector<NvCut> cuts = nv_cuts(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
-    if (cuts.empty()) { return false; }
-    KinematicsUserContext *ctx = kins_here();
-    if (!ctx) { return false; }
-
-    nv_piece = true;
-    EmcPose start = to_ext_pose(canon.endPoint);
-    kins_seed(ctx, &start);
-    double j0[EMCMOT_MAX_JOINTS];
-    for (int j = 0; j < EMCMOT_MAX_JOINTS; j++) { j0[j] = kins.joints[j]; }
-    KinsTravel tr;
-    if (nv_check(cuts, e, j0, NULL, &tr)) {
-        if (!refusal.pending) {
-            refusal.pending = true;
-            refusal.line = -1;
-            refusal.travel = tr;
-        }
-        (void)kins_dropped(line_no);
-    } else {
-        nv_emit(line_no, tag, cuts, e, traverse, false);
-    }
-    nv_piece = false;
-    return true;
 }
 
 void STRAIGHT_FEED(int line_number, double x, double y, double z, double a, double b, double c, double u, double v, double w)
@@ -2192,6 +2591,22 @@ void RIGID_TAP(int line_number, double x, double y, double z, double scale)
     rigidTapMsg->acc = toExtAcc(acc);
     rigidTapMsg->scale = scale;
     if (kins_dropped(line_number)) { return; }
+    // A and C stand still in a tap, so the tram layer moves the point by the
+    // lean alone; canon's end point does not move after a tap
+    {
+        ned_tram t;
+        const TramGate gate = tram_gate(&t, line_number);
+        if (gate == TRAM_REFUSED) { return; }
+        if (gate == TRAM_ON) {
+            TramPiece pc;
+            tram_start(&t);
+            if (!tram_one_piece(&t, rigidTapMsg->pos, &pc)) {
+                tram_refuse(line_number, "the tram layer cannot map the tap");
+                return;
+            }
+            rigidTapMsg->pos = pc.cmd;
+        }
+    }
 
     if(ini_maxvel && acc)  {
         interp_list.set_line_number(line_number);
@@ -2242,6 +2657,11 @@ void STRAIGHT_PROBE(int line_number,
     AccelData accdata = getStraightAcceleration(x, y, z, a, b, c, u, v, w);
     acc = accdata.acc;
     if (kins_dropped(line_number)) { return; }
+
+    {
+        const double e[9] = {x, y, z, a, b, c, u, v, w};
+        if (tram_probe(line_number, e, probe_type, vel, ini_maxvel, acc, jerk)) { return; }
+    }
 
     probeMsg->vel = toExtVel(vel);
     probeMsg->ini_maxvel = toExtVel(ini_maxvel);
@@ -3395,6 +3815,141 @@ static double axis_acc_time(const CANON_POSITION & start, const CANON_POSITION &
 }
 #endif
 
+// an arc as canon planned it on the dro: its circle in canon units, the
+// XYZ length it is timed along, and the rates
+struct TramArc {
+    int line_no;
+    PM_CARTESIAN center, normal, end_xyz;
+    CANON_POSITION endpt;
+    int rotation;
+    double full_angle, length;
+    double vel, v_max, a_max, j_min;
+};
+
+// an arc with A and C still: the cmd arc is the dro arc moved by the lean,
+// exactly (the same circle, centre and end shifted alike), capped by the
+// joints and sent as a circle (a line where it has no turn)
+static void tram_arc_shifted(const TramArc &a, const KinsArc &dro_arc, const TramPiece &pc)
+{
+    const EmcPose &ce = pc.cmd;
+    const PM_CARTESIAN shift(FROM_EXT_LEN(ce.tran.x - dro_arc.end.tran.x),
+                             FROM_EXT_LEN(ce.tran.y - dro_arc.end.tran.y),
+                             FROM_EXT_LEN(ce.tran.z - dro_arc.end.tran.z));
+    KinematicsUserContext *ctx = kins_here();
+    double v = a.vel, vm = a.v_max, am = a.a_max;
+
+    if (ctx && a.length > 0.0) {
+        KinsArc ca;
+        KinsTravel tr;
+        tr.joint = -1;
+        double kv, ka;
+        const PM_CARTESIAN start(FROM_EXT_LEN(tram.cmd.tran.x), FROM_EXT_LEN(tram.cmd.tran.y),
+                                 FROM_EXT_LEN(tram.cmd.tran.z));
+        ca.start = tram.cmd;
+        ca.end = ce;
+        if (kins_arc_circle(&ca, start, a.end_xyz + shift, a.center + shift, a.normal, a.rotation)
+            && kins_cap(ctx, &ca.start, &ca.end, TO_EXT_LEN(a.length),
+                     kins_samples(&ca.start, &ca.end, fabs(a.full_angle) * 180.0 / M_PI),
+                     kins_arc_pose, &ca, &kv, &ka, &tr)) {
+            vm = std::min(vm, FROM_EXT_LEN(kv));
+            v = std::min(v, vm);
+            am = std::min(am, FROM_EXT_LEN(ka));
+        }
+        kins_refuse(&tr);
+    }
+    if (kins_dropped(a.line_no)) { return; }
+    canon.cartesian_move = 1;
+    if (a.rotation == 0) {
+        auto m = std::make_unique<EMC_TRAJ_LINEAR_MOVE>();
+        m->feed_mode = canon.feed_mode;
+        m->end = ce;
+        m->type = EMC_MOTION_TYPE_ARC;
+        m->vel = toExtVel(v);
+        m->ini_maxvel = toExtVel(vm);
+        m->ini_maxjerk = toExtVel(a.j_min);
+        m->acc = toExtAcc(am);
+        m->indexer_jnum = -1;
+        if (v && am) {
+            interp_list.set_line_number(a.line_no);
+            tag_and_send(std::move(m), _tag);
+        }
+    } else {
+        auto m = std::make_unique<EMC_TRAJ_CIRCULAR_MOVE>();
+        m->feed_mode = canon.feed_mode;
+        m->end = ce;
+        m->center = to_ext_len(a.center + shift);
+        m->normal = to_ext_len(a.normal);
+        m->turn = a.rotation > 0 ? a.rotation - 1 : a.rotation;
+        m->type = EMC_MOTION_TYPE_ARC;
+        m->vel = toExtVel(v);
+        m->ini_maxvel = toExtVel(vm);
+        m->ini_maxjerk = toExtVel(a.j_min);
+        m->acc = toExtAcc(am);
+        if (v && am) {
+            interp_list.set_line_number(a.line_no);
+            tag_and_send(std::move(m), _tag);
+        }
+    }
+    canonUpdateEndPoint(a.endpt);
+    tram_stand_at(pc.cmd, pc.dro.a, pc.dro.c);
+}
+
+// an arc that turns A or C: cmd lines along the dro arc (tram_pieces), each
+// timed by its share of the arc
+static void tram_arc_cut(const TramArc &a, const std::vector<TramPiece> &pcs)
+{
+    TramPlan plan;
+    plan.len = a.length;
+    plan.len_ext = TO_EXT_LEN(a.length);
+    plan.angular = false;
+    plan.vel = a.vel;
+    plan.maxvel = a.v_max;
+    plan.acc = a.a_max;
+    plan.jerk = a.j_min;
+    std::vector<TramRate> rates;
+    const bool fits = tram_all_rates(pcs, plan, rates);
+    if (kins_dropped(a.line_no) || !fits) { return; }
+    canon.cartesian_move = 1;
+    tram_send_pieces(TRAM_ARC, a.line_no, _tag, pcs, rates, true);
+    canonUpdateEndPoint(a.endpt);
+    tram_stand_at(pcs.back().cmd, pcs.back().dro.a, pcs.back().dro.c);
+}
+
+// an arc from canon.endPoint through the layer.  The pieces of a turning
+// arc stay within TRAM_PATH_TOL (direction) and the smaller of its tip
+// equivalent and the G64 tolerance (the chord).  false where there is no
+// layer, and the caller sends the arc itself
+static bool tram_arc(const TramArc &a)
+{
+    ned_tram t;
+    const TramGate gate = tram_gate(&t, a.line_no);
+    if (gate != TRAM_ON) { return gate == TRAM_REFUSED; }
+    tram_start(&t);
+
+    KinsArc arc;
+    arc.start = to_ext_pose(canon.endPoint);
+    arc.end = to_ext_pose(a.endpt);
+    if (!kins_arc_circle(&arc, PM_CARTESIAN(canon.endPoint.x, canon.endPoint.y, canon.endPoint.z),
+                         a.end_xyz, a.center, a.normal, a.rotation)) {
+        tram_refuse(a.line_no, "the tram layer cannot lay out the arc");
+        return true;
+    }
+    const bool turns = arc.start.a != arc.end.a || arc.start.c != arc.end.c;
+    double tol_tip = tram_tip_tol(&t);
+    if (turns && canon.motionTolerance > 0.0) { tol_tip = fmin(tol_tip, TO_EXT_LEN(canon.motionTolerance)); }
+    std::vector<TramPiece> pcs;
+    if (!tram_pieces(&t, kins_arc_pose, &arc, turns, tol_tip, pcs)) {
+        tram_refuse(a.line_no, "the tram layer cannot map the arc");
+        return true;
+    }
+    if (turns) {
+        tram_arc_cut(a, pcs);
+    } else {
+        tram_arc_shifted(a, arc, pcs[0]);
+    }
+    return true;
+}
+
 void ARC_FEED(int line_number, 
 				double first_end, double second_end,
 				double first_axis, double second_axis, int rotation,
@@ -3717,6 +4272,13 @@ void ARC_FEED(int line_number,
     // circle plane and helical axis will still be within limits
     double a_max = total_xyz_length / tt_max;
 
+    {
+        const TramArc ta = { line_number, center_cart, normal_cart, end_cart, endpt, rotation,
+                             full_angle, total_xyz_length, std::min(canon.linearFeedRate, v_max),
+                             v_max, a_max, j_min };
+        if (tram_arc(ta)) { return; }
+    }
+
     // and what the joints allow along the arc, through the kinematics
     {
         double kvel, kacc;
@@ -3934,6 +4496,7 @@ static void use_tool_length_offset(const EmcPose& offset, const EmcPose *point)
     auto set_offset_msg = std::make_unique<EMC_TRAJ_SET_OFFSET>();
 
     flush_segments();
+    const double old_tool_z = canon.toolOffset.tran.z;
 
     /* convert to mm units for internal canonical use */
     canon.toolOffset.tran.x = FROM_PROG_LEN(offset.tran.x);
@@ -3964,9 +4527,32 @@ static void use_tool_length_offset(const EmcPose& offset, const EmcPose *point)
         CANON_POSITION at(*point);
         from_prog(at);
         set_offset_msg->point = to_ext_pose(at);
+        // under the tram layer motion's point is the cmd one moved along the
+        // head by the change of length: the joints stay, so A and C stay
+        {
+            ned_tram t_new, t_old;
+            if (tram_gate(&t_new, -1) == TRAM_ON) {
+                const bool old_known = tram_model(&t_old, TO_EXT_LEN(old_tool_z));
+                if (old_known) { tram_start(&t_old); }    // where canon stood, under the old length
+                if (old_known && tram.cmd_valid) {
+                    ned_tram_pt c = tram_pt(tram.cmd);
+                    EmcPose cmd = tram.cmd;
+                    ned_tram_relength(&t_old, &t_new, &c);
+                    tram_set_pt(&cmd, c);
+                    tram_stand_at(cmd, set_offset_msg->point.a, set_offset_msg->point.c);
+                    set_offset_msg->point = cmd;
+                } else {
+                    tram_refuse(-1, "the tram layer cannot place the tool offset change");
+                }
+            }
+        }
         // motion keeps the joints and stands on the point, so the next
         // segment starts there and not where the old offset put it
         canonUpdateEndPoint(at);
+    } else {
+        // no point given: the cmd point canon holds was for the old length;
+        // the next move takes it again from the dro end point (tram_start)
+        tram.cmd_valid = false;
     }
 
     for (int s = 0; s < emcStatus->motion.traj.spindles; s++){
@@ -4027,6 +4613,12 @@ void CHANGE_TOOL()
             w = FROM_EXT_AX(AXIS_W, tool_change_position.w);
         }
 
+        const double e[9] = {x, y, z, a, b, c, u, v, w};
+        if (tram_line(_tag.fields[GM_FIELD_LINE_NUMBER], _tag, e, TRAM_TOOLCHANGE)) {
+            if (refusal.pending) { return; }    // as the path below: no tool load after a refused move
+            interp_list.append(std::move(load_tool_msg));
+            return;
+        }
         VelData veldata = getStraightVelocity(x, y, z, a, b, c, u, v, w);
         AccelData accdata = getStraightAcceleration(x, y, z, a, b, c, u, v, w);
         double jerk = getStraightJerk(x, y, z, a, b, c, u, v, w);
@@ -4487,6 +5079,7 @@ void INIT_CANON()
     canon.g92Offset.w = 0.0;
     SELECT_PLANE(CANON_PLANE::XY);
     canonUpdateEndPoint(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    tram.cmd_valid = false;
     SET_NAIVECAM_TOLERANCE(0);
     for (int s = 0; s < EMCMOT_MAX_SPINDLES; s++) {
         canon.spindle[s].speed = 0.0;
@@ -4608,6 +5201,9 @@ CANON_POSITION GET_EXTERNAL_POSITION()
     canonUpdateEndPoint(FROM_EXT_LEN(pos.tran.x), FROM_EXT_LEN(pos.tran.y), FROM_EXT_LEN(pos.tran.z),
                         FROM_EXT_AX(AXIS_A, pos.a), FROM_EXT_AX(AXIS_B, pos.b), FROM_EXT_AX(AXIS_C, pos.c),
                         FROM_EXT_AX(AXIS_U, pos.u), FROM_EXT_AX(AXIS_V, pos.v), FROM_EXT_AX(AXIS_W, pos.w));
+    // status position is dro (TRAM_STATUS); the cmd point and the seed pair
+    // follow motion's own pose
+    tram_sync(emcStatus->motion.traj.cmd_position, pos);
 
     // now calculate position in program units, for interpreter
     position = unoffset_and_unrotate_pos(canon.endPoint);
@@ -4872,6 +5468,28 @@ double GET_EXTERNAL_POSITION_W(void)
     CANON_POSITION position;
     position = GET_EXTERNAL_POSITION();
     return position.w;
+}
+
+// the joints canon's read-ahead has the machine in at the interpreter's
+// point: the kins inverse of the cmd point canon stands at.  0 where canon
+// predicts none (no tram layer, nothing sent yet)
+int GET_EXTERNAL_PREDICTED_JOINTS(double *joints, int max)
+{
+    ned_tram t;
+    double j[EMCMOT_MAX_JOINTS];
+    int n;
+
+    if (!tram_on(&t)) { return 0; }
+    flush_segments();                   // canon stands where the interpreter is
+    if (!tram.cmd_valid) { return 0; }
+    KinematicsUserContext *ctx = kins_here();
+    if (!ctx) { return 0; }
+    for (int i = 0; i < EMCMOT_MAX_JOINTS; i++) { j[i] = kins.joints[i]; }
+    if (kinematicsUserInverse(ctx, &tram.cmd, j) != 0) { return 0; }
+    n = kinematicsUserGetNumJoints(ctx);
+    if (n > max) { n = max; }
+    for (int i = 0; i < n; i++) { joints[i] = j[i]; }
+    return n;
 }
 
 int GET_EXTERNAL_JOINT_POSITIONS(double *joints, int max)
@@ -5313,6 +5931,11 @@ int UNLOCK_ROTARY(int line_number, int joint_num)
     m->end = to_ext_pose(canon.endPoint.x, canon.endPoint.y, canon.endPoint.z,
                          canon.endPoint.a, canon.endPoint.b, canon.endPoint.c,
                          canon.endPoint.u, canon.endPoint.v, canon.endPoint.w);
+    // under the tram layer motion stands at the cmd point
+    {
+        ned_tram t;
+        if (tram_on(&t) && tram.cmd_valid) { m->end = tram.cmd; }
+    }
     m->vel = m->acc = 1; // nonzero but otherwise doesn't matter
     m->indexer_jnum = -1;
 

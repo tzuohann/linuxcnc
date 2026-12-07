@@ -176,26 +176,36 @@ int kinematicsUserJacobianAt(KinematicsUserContext* ctx,
 const kins_params* kinematicsUserParams(KinematicsUserContext* ctx);
 
 /**
+ * One input parameter of the module by its name (the pin suffix, e.g.
+ * "pivot-length"), as the module's RT pin reads now.
+ *
+ * @param ctx    Kinematics context
+ * @param name   Parameter name as the module's table gives it
+ * @param value  Output: the value
+ * @return 0 on success, -1 where the module has no such input
+ */
+int kinematicsUserParamValue(KinematicsUserContext* ctx, const char* name,
+                             double* value);
+
+/**
+ * Wrap the context in the head tram of ned_tram.h: forward, inverse and the
+ * tool frame are then in dro terms (the real tool), as canon's tram layer
+ * maps them.  The Jacobian is not offered through it.
+ *
+ * @param ctx   Kinematics context of a module with pivot-length,
+ *              azimuth-offset, tilt-sign and tool-length inputs, A and C mapped
+ * @param tram  TRAM_X TRAM_Y TRAM_DA TRAM_PHI (deg); NULL removes it
+ * @return 0 on success, -1 where the module cannot carry it
+ */
+int kinematicsUserSetTram(KinematicsUserContext* ctx, const double* tram);
+
+/**
  * Check if kinematics type is identity (world coords = joint coords)
  *
  * @param ctx  Kinematics context
  * @return 1 if identity, 0 if not
  */
 int kinematicsUserIsIdentity(KinematicsUserContext* ctx);
-
-/**
- * The selected type's distance from its nearest singular pose (kins_ops
- * singular), in degrees of tool direction; nearest, when not NULL, gets
- * that pose.  HUGE_VAL where the type has no singular op.
- */
-double kinematicsUserSingular(KinematicsUserContext* ctx, const EmcPose* pos,
-                              EmcPose* nearest);
-
-/**
- * The pose letters the selected type's singular distance depends on, bit n
- * for EmcPose axis n (A 3, B 4, C 5); 0 where the type has no singular op.
- */
-unsigned kinematicsUserSingularAxes(KinematicsUserContext* ctx);
 
 /**
  * Whether the selected type states its frames from the pose, a parallel

@@ -981,6 +981,17 @@ int GET_EXTERNAL_JOINT_POSITIONS(double * /*joints*/, int /*max*/)
     return 0;
 }
 
+// no machine, no tram layer
+int GET_EXTERNAL_PREDICTED_JOINTS(double * /*joints*/, int /*max*/)
+{
+    return 0;
+}
+
+int GET_EXTERNAL_TRAM(double * /*tram*/)
+{
+    return 0;
+}
+
 double GET_EXTERNAL_PROBE_POSITION_U()
 {
     return 0.;

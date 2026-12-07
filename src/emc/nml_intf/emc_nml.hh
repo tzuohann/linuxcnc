@@ -1101,6 +1101,15 @@ class EMC_TRAJ_STAT:public EMC_TRAJ_STAT_MSG {
                              // (KINSTYPE_*), as the module declares it;
                              // -1 for a type the module does not provide
 
+    // Under the tram layer (ned_tram.h) position, actualPosition and
+    // probedPosition are dro (the real tool, what a program names), and
+    // these are motion's own poses, cmd; without it the two sets are equal
+    EmcPose cmd_position;		// motion's carte_pos_cmd
+    EmcPose cmd_actual_position;	// motion's carte_pos_fb
+    EmcPose cmd_probed_position;	// motion's probedPos
+    double tram[5];		// TRAM_X, TRAM_Y, TRAM_DA, TRAM_PHI, TRAM_PATH_TOL (deg)
+    bool tram_active;		// the layer maps the poses above
+
     StateTag tag;
 };
 

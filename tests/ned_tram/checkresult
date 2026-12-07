@@ -1,0 +1,3 @@
+#!/bin/sh
+# runtests: the result of test.sh passes when every set passed
+exec grep -q "sets failed 0 -> PASS" "$1"

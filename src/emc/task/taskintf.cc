@@ -1712,6 +1712,9 @@ static int last_id_printed = 0;
 static RCS_STATUS last_status = RCS_STATUS::UNINITIALIZED;
 static double last_id_time;
 
+// emccanon.cc: the tram layer's status side
+extern void TRAM_STATUS(EMC_TRAJ_STAT *stat, double tool_ext);
+
 int emcTrajUpdate(EMC_TRAJ_STAT * stat)
 {
     int joint, enables;
@@ -1826,6 +1829,11 @@ int emcTrajUpdate(EMC_TRAJ_STAT * stat)
 	stat->kinematics_type = emcmotConfig.kinType;
 	stat->maxVelocity = emcmotConfig.limitVel;
     }
+
+    // under the tram layer the poses above are motion's, cmd; emccanon.cc
+    // puts the dro poses (the real tool) in their place and keeps motion's
+    // in cmd_*, with the tool length motion applies
+    TRAM_STATUS(stat, emcmotStatus.tool_offset.tran.z);
 
     return 0;
 }
