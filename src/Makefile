@@ -1071,6 +1071,12 @@ maxkins-objs += emc/kinematics/kins_util.o
 maxkins-objs += emc/kinematics/kins_single.o
 maxkins-objs += emc/kinematics/kins_single_module.o
 
+obj-m += ned_ac_kins.o
+ned_ac_kins-objs := emc/kinematics/ned_ac_kins.o
+ned_ac_kins-objs += emc/kinematics/kins_util.o
+ned_ac_kins-objs += emc/kinematics/kins_single.o
+ned_ac_kins-objs += emc/kinematics/kins_single_module.o
+
 obj-m += rotatekins.o
 rotatekins-objs := emc/kinematics/rotatekins.o
 rotatekins-objs += emc/kinematics/kins_util.o
@@ -1406,6 +1412,7 @@ endif
 ../rtlib/kins_single_core$(MODULE_EXT): $(addprefix objects/rt,$(kins_single_core-objs))
 ../rtlib/twinspindlekins$(MODULE_EXT): $(addprefix objects/rt,$(twinspindlekins-objs))
 ../rtlib/maxkins$(MODULE_EXT): $(addprefix objects/rt,$(maxkins-objs))
+../rtlib/ned_ac_kins$(MODULE_EXT): $(addprefix objects/rt,$(ned_ac_kins-objs))
 ../rtlib/rotatekins$(MODULE_EXT): $(addprefix objects/rt,$(rotatekins-objs))
 ../rtlib/tripodkins$(MODULE_EXT): $(addprefix objects/rt,$(tripodkins-objs))
 ../rtlib/corexykins$(MODULE_EXT): $(addprefix objects/rt,$(corexykins-objs))
