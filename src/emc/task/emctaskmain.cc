@@ -766,6 +766,7 @@ static bool isImmediate(NMLTYPE type, const Situation &s)
     switch (type) {
         // in any state
     case EMC_JOINT_SET_BACKLASH_TYPE:
+    case EMC_JOINT_SET_HOMING_PARAMS_TYPE:   // ned
     case EMC_JOINT_UNHOME_TYPE:
     case EMC_TRAJ_SET_SCALE_TYPE:
     case EMC_TRAJ_SET_RAPID_SCALE_TYPE:
@@ -1194,6 +1195,27 @@ static int emcTaskIssueCommand(NMLmsg * cmd)
 			    jog_incr_msg->incr,
                             jog_incr_msg->vel,
                             jog_incr_msg->jjogmode);
+	break;
+    }
+
+    case EMC_JOINT_SET_HOMING_PARAMS_TYPE: {   // ned
+	auto set_homing_params_msg = reinterpret_cast<EMC_JOINT_SET_HOMING_PARAMS *>(cmd);
+	retval = emcJointSetHomingParams(set_homing_params_msg->joint,
+					set_homing_params_msg->home,
+					set_homing_params_msg->offset,
+					set_homing_params_msg->home_final_vel,
+					set_homing_params_msg->search_vel,
+					set_homing_params_msg->latch_vel,
+					set_homing_params_msg->search_dist,
+					set_homing_params_msg->latch_dist,
+					set_homing_params_msg->use_index,
+					set_homing_params_msg->encoder_does_not_reset,
+					set_homing_params_msg->ignore_limits,
+					set_homing_params_msg->is_shared,
+					set_homing_params_msg->home_sequence,
+					set_homing_params_msg->volatile_home,
+					set_homing_params_msg->locking_indexer,
+					set_homing_params_msg->absolute_encoder);
 	break;
     }
 

@@ -231,6 +231,52 @@ class EMC_JOINT_SET_MIN_POSITION_LIMIT:public EMC_JOINT_CMD_MSG {
     double limit;
 };
 
+// ned: EMC_JOINT_SET_HOMING_PARAMS kept (ned_brain declares home in place through it)
+class EMC_JOINT_SET_HOMING_PARAMS:public EMC_JOINT_CMD_MSG {
+  public:
+    // False positive. Triggers on 'offset'
+    // cppcheck-suppress uninitMemberVar
+    EMC_JOINT_SET_HOMING_PARAMS()
+      : EMC_JOINT_CMD_MSG(EMC_JOINT_SET_HOMING_PARAMS_TYPE, sizeof(EMC_JOINT_SET_HOMING_PARAMS)),
+        home(0.0),
+        offset(0.0),
+        home_final_vel(0.0),
+        search_vel(0.0),
+        latch_vel(0.0),
+        search_dist(0.0),
+        latch_dist(0.0),
+        use_index(0),
+        encoder_does_not_reset(0),
+        ignore_limits(0),
+        is_shared(0),
+        home_sequence(0),
+        volatile_home(0),
+        locking_indexer(0),
+        absolute_encoder(0)
+    {};
+
+    // For internal NML/CMS use only.
+    // Sub-class update() calls base-class update()
+    // cppcheck-suppress duplInheritedMember
+    void update(CMS * cms);
+
+    double home;
+    double offset;
+    double home_final_vel;
+    double search_vel;
+    double latch_vel;
+    double search_dist;
+    double latch_dist;
+    int use_index;
+    int encoder_does_not_reset;
+    int ignore_limits;
+    int is_shared;
+    int home_sequence;
+    int volatile_home;
+    int locking_indexer;
+    int absolute_encoder;
+};
+
 class EMC_JOINT_SET_MAX_POSITION_LIMIT:public EMC_JOINT_CMD_MSG {
   public:
     EMC_JOINT_SET_MAX_POSITION_LIMIT()

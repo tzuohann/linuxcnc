@@ -61,6 +61,7 @@ struct PM_CARTESIAN;
 
 #define EMC_JOINT_SET_MIN_POSITION_LIMIT_TYPE         ((NMLTYPE) 107)
 #define EMC_JOINT_SET_MAX_POSITION_LIMIT_TYPE         ((NMLTYPE) 108)
+#define EMC_JOINT_SET_HOMING_PARAMS_TYPE              ((NMLTYPE) 112)   // ned: kept for ned_brain declare
 #define EMC_JOINT_HOME_TYPE                           ((NMLTYPE) 123)
 #define EMC_JOG_CONT_TYPE                             ((NMLTYPE) 124)
 #define EMC_JOG_INCR_TYPE                             ((NMLTYPE) 125)

@@ -73,6 +73,9 @@ int emcFormat(NMLTYPE type, void *buffer, CMS * cms)
     case EMC_JOINT_SET_BACKLASH_TYPE:
 	((EMC_JOINT_SET_BACKLASH *) buffer)->update(cms);
 	break;
+    case EMC_JOINT_SET_HOMING_PARAMS_TYPE:
+	((EMC_JOINT_SET_HOMING_PARAMS *) buffer)->update(cms);
+	break;
     case EMC_JOINT_SET_MAX_POSITION_LIMIT_TYPE:
 	((EMC_JOINT_SET_MAX_POSITION_LIMIT *) buffer)->update(cms);
 	break;
@@ -340,6 +343,8 @@ const char *emc_symbol_lookup(uint32_t type)
 	return "EMC_JOINT_OVERRIDE_LIMITS";
     case EMC_JOINT_SET_BACKLASH_TYPE:
 	return "EMC_JOINT_SET_BACKLASH";
+    case EMC_JOINT_SET_HOMING_PARAMS_TYPE:
+	return "EMC_JOINT_SET_HOMING_PARAMS";
     case EMC_JOINT_SET_MAX_POSITION_LIMIT_TYPE:
 	return "EMC_JOINT_SET_MAX_POSITION_LIMIT";
     case EMC_JOINT_SET_MIN_POSITION_LIMIT_TYPE:
@@ -1538,6 +1543,31 @@ void EMC_SET_DEBUG::update(CMS * cms)
 void EMC_TASK_PLAN_STEP::update(CMS * cms)
 {
     EMC_TASK_CMD_MSG::update(cms);
+}
+
+/*
+*	NML/CMS Update function for EMC_JOINT_SET_HOMING_PARAMS
+*	Manually generated - do not use NML CodeGen Java Applet.
+*/
+// cppcheck-suppress duplInheritedMember
+void EMC_JOINT_SET_HOMING_PARAMS::update(CMS * cms)
+{
+    EMC_JOINT_CMD_MSG::update(cms);
+    cms->update(home);
+    cms->update(offset);
+    cms->update(home_final_vel);
+    cms->update(search_vel);
+    cms->update(latch_vel);
+    cms->update(search_dist);
+    cms->update(latch_dist);
+    cms->update(use_index);
+    cms->update(encoder_does_not_reset);
+    cms->update(ignore_limits);
+    cms->update(is_shared);
+    cms->update(home_sequence);
+    cms->update(volatile_home);
+    cms->update(locking_indexer);
+    cms->update(absolute_encoder);
 }
 
 /*
