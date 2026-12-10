@@ -1023,6 +1023,10 @@ static struct {
     // external units, and the (cmd A/C, dro A/C) pair, the seed of the next
     // tram^-1
     bool cmd_valid;
+    // cmd_valid was dropped by canon itself (a tool offset change with no
+    // point), while canon's own cmd A/C still stand: tram_start seeds from
+    // them, not from motion's status, which is behind the read-ahead
+    bool reseed_own;
     EmcPose cmd;
     ned_tram_seed seed;
     // the programmed term condition is due before the next move (tram_term_cond)
@@ -1142,6 +1146,7 @@ static void tram_stand_at(const EmcPose &cmd, double a_dro, double c_dro)
 {
     tram.cmd = cmd;
     tram.cmd_valid = true;
+    tram.reseed_own = false;
     tram.seed.a_cmd = cmd.a;
     tram.seed.c_cmd = cmd.c;
     tram.seed.a_dro = a_dro;
@@ -1202,6 +1207,9 @@ void TRAM_STATUS(EMC_TRAJ_STAT *stat, double tool_ext)
     stat->tram_active = tram_model(&t, tool_ext);
     if (!stat->tram_active) { return; }
     tram_dro_of_cmd(&t, stat->cmd_position, &tram.live_pos, &stat->position);
+    /* ned 2026-12-07: the feedback dro is seeded by the commanded dro (where the tool leaves C
+       free the seed's C stands; a seed of its own went stale) */
+    tram.live_act = tram.live_pos;
     tram_dro_of_cmd(&t, stat->cmd_actual_position, &tram.live_act, &stat->actualPosition);
     ned_tram_seed probe_seed = tram.live_pos;
     tram_dro_of_cmd(&t, stat->cmd_probed_position, &probe_seed, &stat->probedPosition);
@@ -1724,6 +1732,14 @@ static void tram_start(const ned_tram *t)
     ned_tram_seed seed;
     seed.a_cmd = emcStatus->motion.traj.cmd_position.a;
     seed.c_cmd = emcStatus->motion.traj.cmd_position.c;
+    if (tram.reseed_own && std::isfinite(tram.seed.a_cmd) && std::isfinite(tram.seed.c_cmd)) {
+        // the joints have not moved since canon last stood: on the C pole
+        // (dro vertical) the status position, read ahead of motion, would
+        // pick the other branch, a C turn of 180 deg the move never planned
+        seed.a_cmd = tram.seed.a_cmd;
+        seed.c_cmd = tram.seed.c_cmd;
+    }
+    tram.reseed_own = false;
     seed.a_dro = seed.c_dro = NAN;
     if (tram_cmd_of_dro(t, here, seed, &tram.cmd, &tram.seed) == 0) { tram.cmd_valid = true; }
 }
@@ -1873,6 +1889,11 @@ static bool tram_rates(KinematicsUserContext *ctx, const EmcPose &from, const Tr
             r->vel = fmin(r->vel, cv);
             r->maxvel = fmin(r->maxvel, cv);
             r->acc = fmin(r->acc, ca);
+        }
+        if (kins.debug) {
+            fprintf(stderr, "canon tram rate: lm %.9g dA %.6f dC %.6f dxyz %.9g %.9g %.9g samples %d cap vel %.6g -> vel %.6g\n",
+                    lm, pc.cmd.a - from.a, pc.cmd.c - from.c, pc.cmd.tran.x - from.tran.x, pc.cmd.tran.y - from.tran.y,
+                    pc.cmd.tran.z - from.tran.z, kins_samples(&cl.start, &cl.end, 0.0), cv, r->vel);
         }
         if (tr.joint >= 0) {
             kins_refuse(&tr);
@@ -2095,6 +2116,11 @@ static void tram_send_pieces(TramKind kind, int line_no, const StateTag &tag, co
     std::vector<double> meas, kink;
     const unsigned int move = turns ? tram_join(pcs, plan, rates, meas, kink) : 0;
     for (size_t i = 0; i < last; i++) {
+        if (kins.debug) {
+            fprintf(stderr, "canon tram send: move %u piece %zu to A%.4f C%.4f measure %.6g vel %.6g maxvel %.6g acc %.6g kink %.6g\n",
+                    move, i + 1, pcs[i].cmd.a, pcs[i].cmd.c, move ? meas[i] : 0.0, rates[i].vel, rates[i].maxvel,
+                    rates[i].acc, move ? kink[i] : -1.0);
+        }
         tram_send_piece(kind, line_no, tag, pcs[i].cmd, rates[i], move, move ? meas[i] : 0.0, move ? kink[i] : -1.0);
     }
     TramRate r = rates[last];
@@ -4700,7 +4726,9 @@ static void use_tool_length_offset(const EmcPose& offset, const EmcPose *point)
         canonUpdateEndPoint(at);
     } else {
         // no point given: the cmd point canon holds was for the old length;
-        // the next move takes it again from the dro end point (tram_start)
+        // the next move takes it again from the dro end point (tram_start),
+        // seeded by canon's own cmd A/C: a tool length change moves no joint
+        if (tram.cmd_valid) { tram.reseed_own = true; }
         tram.cmd_valid = false;
     }
 

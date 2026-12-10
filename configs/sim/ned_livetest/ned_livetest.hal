@@ -1,0 +1,23 @@
+# ned_livetest (tram-canon-layer build): loopback joints, ned_ac_kins head constants; the C-axis lean is in [TRAM] (canon), kins lean 0
+loadrt [KINS]KINEMATICS
+loadrt [EMCMOT]EMCMOT servo_period_nsec=[EMCMOT]SERVO_PERIOD num_joints=[KINS]JOINTS
+addf motion-command-handler servo-thread
+addf motion-controller servo-thread
+setp homing.move-allow 1    # the homing gate in this homing.c: a sim home may move
+
+# head: A axis centreline -> spindle gauge line (mm), A tilts in YZ at C = 0
+setp ned_ac_kins.pivot-length 156.4814
+setp ned_ac_kins.azimuth-offset 90
+setp ned_ac_kins.tilt-sign 1
+
+net j0pos joint.0.motor-pos-cmd => joint.0.motor-pos-fb
+net j1pos joint.1.motor-pos-cmd => joint.1.motor-pos-fb
+net j2pos joint.2.motor-pos-cmd => joint.2.motor-pos-fb
+net j3pos joint.3.motor-pos-cmd => joint.3.motor-pos-fb
+net j4pos joint.4.motor-pos-cmd => joint.4.motor-pos-fb
+net j5pos joint.5.motor-pos-cmd => joint.5.motor-pos-fb
+net j6pos joint.6.motor-pos-cmd => joint.6.motor-pos-fb
+
+net estop-loop iocontrol.0.user-enable-out => iocontrol.0.emc-enable-in
+net tool-prep-loop iocontrol.0.tool-prepare => iocontrol.0.tool-prepared
+net tool-change-loop iocontrol.0.tool-change => iocontrol.0.tool-changed
