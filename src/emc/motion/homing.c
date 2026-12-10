@@ -754,7 +754,19 @@ static void base_write_homing_out_pins(int njoints)
     one_joint_home_data_t *addr;
     for (jno = 0; jno < njoints; jno++) {
         addr = &(joint_home_data->jhd[jno]);
-        hal_set_bool(addr->homing,     H[jno].homing);     // OUT
+        if(!(hal_get_bool(addr->homing) && !H[jno].homing && homing_active)) {
+            // Prevent race condition.
+            // (See also emc/motion/control.c: update_status())
+            // The homing status variable turns false before homing_active state
+            // turns false. This means that a new homing command on a joint might
+            // fail due to the homing state machine being active while all joints
+            // already are in the 'not homing' state.
+            // Solution:
+            // Do not update the homing status when going from homing --> not homing
+            // and the state machine is still active. The homing status deassertion
+            // must be delayed until the state machine is done.
+            hal_set_bool(addr->homing, H[jno].homing);
+        }
         hal_set_bool(addr->homed,      H[jno].homed);      // OUT
         hal_set_sint(addr->home_state, H[jno].home_state); // OUT
         // index_enable is a HAL_IO pin: the encoder driver also writes it
@@ -942,60 +954,6 @@ static bool sync_ready(int joint_num)
     return 1; // ready
 } // sync_ready()
 
-/* Joints of a negative home sequence are the coupled sides of one
-   machine and run every leg together: they back off together when any
-   side starts on its switch, search together, finish the search at latch
-   speed once the first side has tripped, back off at latch speed once
-   all have tripped, and latch together. The sides are then never driven
-   apart by more than the misalignment of their switches. */
-static bool sync_partner(int joint_num, int jno)
-{
-    if (jno == joint_num)                                 {return 0;}
-    if (!H[jno].joint_in_sequence)                        {return 0;}
-    if (ABS(H[jno].home_sequence) != current_sequence)    {return 0;}
-    if (ABS(H[joint_num].home_sequence) != current_sequence) {return 0;}
-    if (H[jno].home_flags & HOME_ABSOLUTE_ENCODER)        {return 0;}
-    return 1;
-}
-
-// a partner sits on its switch before having searched for it
-static bool sync_partner_on_switch(int joint_num)
-{
-    int jno;
-    if (H[joint_num].home_sequence >= 0) {return 0;}
-    for (jno = 0; jno < all_joints; jno++) {
-        if (!sync_partner(joint_num, jno))                    {continue;}
-        if (!H[jno].home_sw)                                  {continue;}
-        if (H[jno].home_state > HOME_INITIAL_SEARCH_WAIT)     {continue;}
-        return 1;
-    }
-    return 0;
-}
-
-// a partner has found its switch
-static bool sync_partner_tripped(int joint_num)
-{
-    int jno;
-    if (H[joint_num].home_sequence >= 0) {return 0;}
-    for (jno = 0; jno < all_joints; jno++) {
-        if (!sync_partner(joint_num, jno))                    {continue;}
-        if (H[jno].home_state >= HOME_SET_COARSE_POSITION)    {return 1;}
-    }
-    return 0;
-}
-
-// a partner has not reached the given state yet
-static bool sync_partner_before(int joint_num, home_state_t state)
-{
-    int jno;
-    if (H[joint_num].home_sequence >= 0) {return 0;}
-    for (jno = 0; jno < all_joints; jno++) {
-        if (!sync_partner(joint_num, jno))                    {continue;}
-        if (H[jno].home_state < state)                        {return 1;}
-    }
-    return 0;
-}
-
 static int base_1joint_state_machine(int joint_num)
 {
     emcmot_joint_t *joint;
@@ -1154,8 +1112,8 @@ static int base_1joint_state_machine(int joint_num)
                the home switch.  It terminates when the switch is cleared
                successfully.  If the move ends or hits a limit before it
                clears the switch, the home is aborted. */
-            /* are we and our partners off the home switches yet? */
-            if (! home_sw_active && ! sync_partner_on_switch(joint_num)) {
+            /* are we off home switch yet? */
+            if (! home_sw_active) {
                 /* yes, stop motion */
                 joint->free_tp.enable = 0;
                 /* begin initial search */
@@ -1184,8 +1142,8 @@ static int base_1joint_state_machine(int joint_num)
                 break;
             }
             H[joint_num].pause_timer = 0;
-            /* make sure we or a partner aren't already on home switch */
-            if (home_sw_active || sync_partner_on_switch(joint_num)) {
+            /* make sure we aren't already on home switch */
+            if (home_sw_active) {
                 /* already on switch, need to back off it first */
                 H[joint_num].home_state = HOME_INITIAL_BACKOFF_START;
                 immediate_state = 1;
@@ -1212,12 +1170,6 @@ static int base_1joint_state_machine(int joint_num)
                 H[joint_num].home_state = HOME_SET_COARSE_POSITION;
                 immediate_state = 1;
                 break;
-            }
-            /* a partner found its switch first: finish at latch speed */
-            if (   (H[joint_num].home_latch_vel != 0.0)
-                && (joint->free_tp.max_vel > fabs(H[joint_num].home_latch_vel))
-                && sync_partner_tripped(joint_num)) {
-                joint->free_tp.max_vel = fabs(H[joint_num].home_latch_vel);
             }
             ABORT_CHECK(joint_num);
             break;
@@ -1263,11 +1215,6 @@ static int base_1joint_state_machine(int joint_num)
             /* is the joint already moving? */
             if (joint->free_tp.active) {
                 /* yes, reset delay, wait until joint stops */
-                H[joint_num].pause_timer = 0;
-                break;
-            }
-            /* back off together with the partners */
-            if (sync_partner_before(joint_num, HOME_SET_COARSE_POSITION)) {
                 H[joint_num].pause_timer = 0;
                 break;
             }
@@ -1320,11 +1267,6 @@ static int base_1joint_state_machine(int joint_num)
             /* is the joint already moving? */
             if (joint->free_tp.active) {
                 /* yes, reset delay, wait until joint stops */
-                H[joint_num].pause_timer = 0;
-                break;
-            }
-            /* latch together with the partners */
-            if (sync_partner_before(joint_num, HOME_RISE_SEARCH_START)) {
                 H[joint_num].pause_timer = 0;
                 break;
             }
@@ -1384,11 +1326,6 @@ static int base_1joint_state_machine(int joint_num)
             /* is the joint already moving? */
             if (joint->free_tp.active) {
                 /* yes, reset delay, wait until joint stops */
-                H[joint_num].pause_timer = 0;
-                break;
-            }
-            /* latch together with the partners */
-            if (sync_partner_before(joint_num, HOME_RISE_SEARCH_START)) {
                 H[joint_num].pause_timer = 0;
                 break;
             }
@@ -1754,35 +1691,10 @@ static int base_1joint_state_machine(int joint_num)
     return homing_flag;
 } // base_1joint_state_machine()
 
-/* Called after the joint state machines.  Move the sequence on in the
-   cycle its last joint finished, so homing_active drops together with
-   that joint's homing flag and a new home command is accepted as soon
-   as no joint reads homing. */
-static void update_homing_active(void)
-{
-    int jno;
-    if (sequence_state == HOME_SEQUENCE_WAIT_JOINTS) {
-        do_homing_sequence();   // group done => START_JOINTS
-        if (sequence_state == HOME_SEQUENCE_START_JOINTS) {
-            do_homing_sequence();   // next group started, or IDLE
-        }
-    }
-    for (jno = 0; jno < all_joints; jno++) {
-        if (!H[jno].joint_in_sequence)            { continue; }
-        if (!GET_JOINT_ACTIVE_FLAG(&joints[jno])) { continue; }
-        if (H[jno].home_state != HOME_IDLE) {
-            homing_active = 1;
-            return;
-        }
-    }
-    if (sequence_state == HOME_SEQUENCE_IDLE) {
-        homing_active = 0;
-    }
-}
-
 static bool base_do_homing(void)
 {
     int  joint_num;
+    int  homing_flag = 0;
     bool beginning_allhomed = get_allhomed();
 
     do_homing_sequence();
@@ -1791,9 +1703,16 @@ static bool base_do_homing(void)
         if (!H[joint_num].joint_in_sequence)            { continue; }
         if (!GET_JOINT_ACTIVE_FLAG(&joints[joint_num])) { continue; }
         // DEFAULT joint homing state machine:
-        base_1joint_state_machine(joint_num);
+        homing_flag += base_1joint_state_machine(joint_num);
     }
-    update_homing_active();
+    if ( homing_flag > 0 ) { /* one or more joint is homing */
+        homing_active = 1;
+    } else { /* is a homing sequence in progress? */
+        if (sequence_state == HOME_SEQUENCE_IDLE) {
+            /* no, single joint only, we're done */
+            homing_active = 0;
+        }
+    }
     // return 1 if homing completed this period
     if (!beginning_allhomed && get_allhomed()) {homing_active=0; return 1;}
     return 0;
