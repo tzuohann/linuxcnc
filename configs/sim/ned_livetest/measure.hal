@@ -1,0 +1,6 @@
+# ned_pole_test headless only (run_tests.sh): joint A and joint C commanded
+# positions every servo period, read by measure.py through halsampler
+loadrt sampler depth=400000 cfg=ff
+addf sampler.0 servo-thread
+net sa joint.4.pos-cmd => sampler.0.pin.0
+net sc joint.5.pos-cmd => sampler.0.pin.1
