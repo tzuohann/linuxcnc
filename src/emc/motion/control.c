@@ -268,9 +268,32 @@ void emcmotController(void *arg, long period)
     if (!emcmotStatus->on_soft_limit && !hal_get_bool(emcmot_hal_data->jog_inhibit)) {  // change from teleop to move off joint soft limit
         axis_handle_jogwheels(GET_MOTION_TELEOP_FLAG(), GET_MOTION_ENABLE_FLAG(), get_homing_is_active());
     }
-    if (   (emcmotStatus->motion_state == EMCMOT_MOTION_FREE)
-        && do_homing()) {
-        switch_to_teleop_mode();
+    /* ned 2026-12-07: the switch to teleop on "all homed" waits for the
+       slower of the homing and any free-mode joint move still running
+       (Home All moves A/C to 0 by joint jogs while X/Y home; X/Y finishing
+       first used to cancel the A/C jog, switch_to_teleop_mode() disables
+       every free_tp). Pending is dropped if motion leaves FREE or a joint
+       is unhomed before it fires. */
+    {
+        static int teleop_pending = 0;
+        if (   (emcmotStatus->motion_state == EMCMOT_MOTION_FREE)
+            && do_homing()) {
+            teleop_pending = 1;
+        }
+        if (teleop_pending) {
+            if (emcmotStatus->motion_state != EMCMOT_MOTION_FREE || !get_allhomed()) {
+                teleop_pending = 0;
+            } else {
+                int jn, busy = 0;
+                for (jn = 0; jn < ALL_JOINTS; jn++) {
+                    if (joints[jn].free_tp.active) { busy = 1; break; }
+                }
+                if (!busy) {
+                    teleop_pending = 0;
+                    switch_to_teleop_mode();
+                }
+            }
+        }
     }
 
     /* PLANNER_SWITCH_DEFER (reversible): apply a latched PLANNER_TYPE switch once the
@@ -744,6 +767,15 @@ static void do_forward_kins(void)
                to another pose with the same joints, and then stays on it */
             if (!emcmotStatus->carte_pos_fb_ok && !fb_solved) {
                 emcmotStatus->carte_pos_fb = emcmotStatus->world_home;
+            } else if (emcmotStatus->carte_pos_fb_ok) {
+                /* ned 2026-12-07 (as the I and P3 trees): seed the feedback
+                   pose with the commanded pose. Where the joints leave a
+                   coordinate free (ned_ac_kins: C with the tool on the C
+                   axis) the forward keeps the seed's value; a feedback pose
+                   seeded only by itself kept a stale C (the DRO showed
+                   C -252 with C 0 commanded). The commanded pose is the same
+                   branch, within the following error. */
+                emcmotStatus->carte_pos_fb = emcmotStatus->carte_pos_cmd;
             }
             seed = emcmotStatus->carte_pos_fb;
             /* calculate Cartesean position feedback from joint pos fb */
@@ -1941,11 +1973,22 @@ static void get_pos_cmds(long period)
 	/* set position commands to match feedbacks, this avoids
 	   disturbances and/or following errors when enabling */
 	emcmotStatus->carte_pos_cmd = emcmotStatus->carte_pos_fb;
+	/* a joint segment hold from before the disable (or one made while
+	   disabled by a tool offset change in COORD) must not apply after it */
+	joint_hold_valid = 0;
 	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
 	    /* point to joint struct */
 	    joint = &joints[joint_num];
 	    /* save old command */
 	    joint->pos_cmd = joint->pos_fb;
+	    /* the coarse command is the inverse kinematics' seed on the first
+	       COORD/TELEOP cycle after enable (positions[] above): left at the
+	       last enabled value -- the joints of a move that faulted -- an
+	       inverse that picks its branch from the seed steps a joint the
+	       moment motion is enabled again (live 2026-12-07: a pole snap
+	       faulted joint 5, ON then commanded C 180 deg away, following
+	       error at once). Held at the feedback like pos_cmd. */
+	    joint->coarse_pos = joint->pos_fb;
 	    /* set joint velocity and acceleration to zero */
 	    joint->vel_cmd = 0.0;
 	    joint->acc_cmd = 0.0;
